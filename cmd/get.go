@@ -82,7 +82,7 @@ func newShellCmd(shCmd string) *exec.Cmd {
 }
 
 func (c *getCmdContext) doExec(shCmd string) (string, error) {
-	cmd := newShellCmd(shCmd)
+	cmd := c.shellCommand(shCmd)
 	cmd.Dir = c.WorkingDir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -109,7 +109,7 @@ func (c *getCmdContext) echoEvalf(shCmd string, a ...any) error {
 
 func (c *getCmdContext) echoEval(shCmd string) error {
 	c.CmdEchoFunc(shCmd, c.WorkingDir)
-	cmd := newShellCmd(shCmd)
+	cmd := c.shellCommand(shCmd)
 	cmd.Dir = c.WorkingDir
 	cmd.Stdout = c.Stdout
 	cmd.Stderr = c.Stderr
@@ -146,10 +146,11 @@ Arguments:
 				dir := getLocalDir(gitUrl)
 
 				getCmdContext := &getCmdContext{
-					Stdout:      os.Stdout,
-					Stderr:      os.Stderr,
-					CmdEchoFunc: func(cmd, dir string) { color.Cyan(" + %s", cmd) },
-					WorkingDir:  dir,
+					shellCommand: newShellCmd,
+					Stdout:       os.Stdout,
+					Stderr:       os.Stderr,
+					CmdEchoFunc:  func(cmd, dir string) { color.Cyan(" + %s", cmd) },
+					WorkingDir:   dir,
 				}
 				err = getCmdContext.doGet(gitUrl, branchOrCommit, update)
 				if err != nil {
@@ -166,10 +167,11 @@ Arguments:
 }
 
 type getCmdContext struct {
-	WorkingDir  string
-	Stdout      io.Writer
-	Stderr      io.Writer
-	CmdEchoFunc func(cmd, dir string)
+	shellCommand func(string) *exec.Cmd
+	WorkingDir   string
+	Stdout       io.Writer
+	Stderr       io.Writer
+	CmdEchoFunc  func(cmd, dir string)
 }
 
 func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update bool) error {

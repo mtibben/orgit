@@ -7,12 +7,14 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	ignore "github.com/sabhiram/go-gitignore"
 	"github.com/sourcegraph/conc/pool"
@@ -41,9 +43,16 @@ func init() {
 `,
 		Run: func(cmd *cobra.Command, args []string) {
 			orgUrlArg := args[0]
-			err := doSync(cmd.Context(), orgUrlArg, !noCloneFlag, !noUpdateFlag, !noArchiveFlag, tidyFlag, logLevelFlag)
+			logger := NewProgressLogger(logLevelFlag)
+			err := runUntilInterrupted(cmd.Context(), logger, func(ctx context.Context) error {
+				return doSync(ctx, orgUrlArg, !noCloneFlag, !noUpdateFlag, !noArchiveFlag, tidyFlag, logger)
+			})
+			if errors.Is(err, context.Canceled) {
+				cmd.PrintErrln("Sync cancelled.")
+				os.Exit(130)
+			}
 			if err != nil {
-				fmt.Println(err)
+				cmd.PrintErrln(err)
 				os.Exit(1)
 			}
 		},
@@ -67,60 +76,68 @@ func init() {
 
 var dryRun = false
 
-func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy bool, loglevel string) (err error) {
-	ctx, ctxCancel := context.WithCancel(ctx)
+func runUntilInterrupted(ctx context.Context, logger *ProgressLogger, run func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	defer signal.Stop(signals)
+	done := make(chan error, 1)
+	go func() { done <- run(ctx) }()
 
-	logger := NewProgressLogger(loglevel)
-
-	workerPool := NewSyncReposWorkerPool(ctx, clone, update, archive, logger)
-	var workerPoolWait = sync.OnceFunc(func() {
-		werr := workerPool.Wait()
-		if werr != nil {
-			logger.EndProgressLine("didn't fully complete")
+	start := time.Now()
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-signals:
+			signal.Stop(signals)
+			logger.Info("Aborting sync... Press Ctrl-C again to exit immediately.")
+			cancel()
+			<-done
+			return context.Canceled
+		case <-ticker.C:
+			logger.ReportActivity(time.Since(start))
 		}
-		if err == nil {
-			err = werr
-		}
-		logger.EndProgressLine("done")
-	})
-	defer workerPoolWait()
-
-	// channel to trigger cancellation
-	// try to shutdown gracefully by waiting for workers to finish
-	gracefulShutdownTrigger := make(chan os.Signal, 1)
-	go func() {
-		<-gracefulShutdownTrigger
-		logger.EndProgressLine("cancelled")
-		logger.Info("Aborting sync...")
-		ctxCancel()      // cancel the context, closing the ctx.Done channel
-		workerPoolWait() // wait for all workers to finish
-		os.Exit(1)
-	}()
-
-	// catch Ctrl-C, SIGINT, SIGTERM, SIGQUIT and gracefully shutdown
-	signal.Notify(gracefulShutdownTrigger, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
-
-	repoProvider, err := RepoProviderFor(orgUrlStr)
-	if err != nil {
-		return fmt.Errorf("couldn't find provider for '%s': %w", orgUrlStr, err)
 	}
+}
 
+func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy bool, logger *ProgressLogger) error {
 	repoPath, err := ParseRepoName(orgUrlStr)
 	if err != nil {
-		return fmt.Errorf("couldn't parse '%s': %w", orgUrlStr, err)
+		return err
+	}
+	repoProvider, err := RepoProviderFor(repoPath.String())
+	if err != nil {
+		return err
 	}
 
-	logger.Info(fmt.Sprintf("Syncing to '%s'", repoPath.LocalPathAbsolute()))
-
-	err = repoProvider.ListRepos(ctx, repoPath.Path, archive, workerPool.remoteReposChan)
-	close(workerPool.remoteReposChan) // close the channel to signal that no more repos will be sent
-	if err != nil && !errors.Is(err, context.Canceled) {
-		err = fmt.Errorf("couldn't list repos for '%s': %w", orgUrlStr, err)
+	listing := fmt.Sprintf("Listing repositories from %s", repoPath)
+	logger.SetActivity(listing)
+	logger.Info(fmt.Sprintf("%s (syncing to %s)", listing, repoPath.LocalPathAbsolute()))
+	workerPool := NewSyncReposWorkerPool(ctx, clone, update, archive, logger)
+	listErr := repoProvider.ListRepos(ctx, repoPath.Path, archive, workerPool.remoteReposChan)
+	close(workerPool.remoteReposChan)
+	logger.SetActivity("Waiting for repository operations")
+	workErr := workerPool.Wait()
+	if ctx.Err() != nil {
+		logger.EndProgressLine("cancelled")
+		return ctx.Err()
 	}
-
-	workerPoolWait()
-	if tidy && ctx.Err() != context.Canceled {
-		logger.Info("Tidying...")
+	if listErr != nil {
+		logger.EndProgressLine("incomplete")
+		return fmt.Errorf("couldn't list repos for '%s': %w", orgUrlStr, listErr)
+	}
+	if workErr != nil {
+		logger.EndProgressLine("incomplete")
+	} else {
+		logger.EndProgressLine("done")
+	}
+	if tidy {
+		logger.SetActivity("Tidying the workspace")
+		logger.Info("Tidying the workspace")
 		tidier := TidyAction{
 			repoProvider: repoProvider,
 			logger:       logger,
@@ -128,8 +145,10 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 		}
 		tidier.Tidy(ctx, repoPath)
 	}
-
-	return err
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return workErr
 }
 
 func osMove(oldpath, newpath string) error {
@@ -157,6 +176,9 @@ type TidyAction struct {
 func (t *TidyAction) Tidy(ctx context.Context, repoPath RepoName) {
 	wg := sync.WaitGroup{}
 	err := fs.WalkDir(os.DirFS(getWorkspaceDir()), repoPath.String(), func(relativePath string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return fs.SkipAll
+		}
 		if err != nil {
 			panic(err)
 		}
@@ -283,7 +305,7 @@ type syncReposWorkerPool struct {
 	archiveRepos            bool
 	ignore                  *ignore.GitIgnore
 	remoteReposChan         chan RemoteRepo
-	remoteReposChanFinished chan bool
+	remoteReposChanFinished chan struct{}
 
 	remoteRepos sync.Map
 }
@@ -300,11 +322,11 @@ func NewSyncReposWorkerPool(ctx context.Context, clone, update, archive bool, pr
 		progressWriter:          progressWriter,
 		ignore:                  getIgnorePatterns(),
 		remoteReposChan:         make(chan RemoteRepo, RemoteReposChannelSize),
-		remoteReposChanFinished: make(chan bool),
+		remoteReposChanFinished: make(chan struct{}),
 		remoteRepos:             sync.Map{},
 	}
 
-	go p.startRemoteReposChanListener()
+	go p.startRemoteReposChanListener(ctx)
 	return p
 }
 
@@ -321,15 +343,18 @@ func (p *syncReposWorkerPool) createJob(r RemoteRepo) func(context.Context) erro
 		panic("RepoName is empty")
 	}
 	return func(ctx context.Context) error {
-		if ctx.Err() == context.Canceled {
+		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
 		p.remoteRepos.Store(r.RepoName.String(), r)
 
-		err := p.doWork(r)
+		err := p.doWork(ctx, r)
 		if err != nil {
-			p.progressWriter.InfoWithSignalInteruptRaceDelay(ctx, err.Error())
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			p.progressWriter.Info(err.Error())
 			return fmt.Errorf("error doing work: %w", err)
 		}
 
@@ -337,8 +362,11 @@ func (p *syncReposWorkerPool) createJob(r RemoteRepo) func(context.Context) erro
 	}
 }
 
-func (p *syncReposWorkerPool) startRemoteReposChanListener() {
+func (p *syncReposWorkerPool) startRemoteReposChanListener(ctx context.Context) {
 	for r := range p.remoteReposChan {
+		if ctx.Err() != nil {
+			break
+		}
 		if p.canIgnore(r) {
 			continue
 		}
@@ -347,11 +375,6 @@ func (p *syncReposWorkerPool) startRemoteReposChanListener() {
 		// start a new goroutine for each job
 		p.workerPool.Go(p.createJob(r))
 	}
-	p.remoteReposChanFinished <- true
-}
-
-func (p *syncReposWorkerPool) waitForRemoteReposChan() {
-	<-p.remoteReposChanFinished
 	close(p.remoteReposChanFinished)
 }
 
@@ -363,7 +386,7 @@ type RemoteRepo struct {
 }
 
 func (p *syncReposWorkerPool) Wait() error {
-	p.waitForRemoteReposChan()
+	<-p.remoteReposChanFinished
 
 	err := p.workerPool.Wait()
 	if err != nil {
@@ -382,7 +405,7 @@ func (p *syncReposWorkerPool) canIgnore(r RemoteRepo) bool {
 	return false
 }
 
-func (p *syncReposWorkerPool) doWork(r RemoteRepo) error {
+func (p *syncReposWorkerPool) doWork(ctx context.Context, r RemoteRepo) error {
 	gitUrl, _ := url.Parse(r.CloneUrl)
 	localDir := getLocalDir(gitUrl)
 	localDirExists := dirExists(localDir)
@@ -406,10 +429,11 @@ func (p *syncReposWorkerPool) doWork(r RemoteRepo) error {
 	}
 
 	c := getCmdContext{
-		Stdout:      p.progressWriter.WriterFor(localDir),
-		Stderr:      p.progressWriter.WriterFor(localDir),
-		CmdEchoFunc: p.progressWriter.EventExecCmd,
-		WorkingDir:  localDir,
+		shellCommand: func(command string) *exec.Cmd { return syncShellCommand(ctx, command) },
+		Stdout:       p.progressWriter.WriterFor(localDir),
+		Stderr:       p.progressWriter.WriterFor(localDir),
+		CmdEchoFunc:  p.progressWriter.EventExecCmd,
+		WorkingDir:   localDir,
 	}
 	if localDirExists {
 		if p.updateRepos {

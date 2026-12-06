@@ -1,13 +1,12 @@
 package cmd
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,8 +33,9 @@ type ProgressLogger struct {
 	statsErrors          atomic.Int32
 	statsArchived        atomic.Int32
 
+	mu                       sync.Mutex
+	activity                 string
 	stateProgressLineRunning bool
-	doneMsg                  string
 }
 
 func NewProgressLogger(logLevel string) *ProgressLogger {
@@ -95,7 +95,8 @@ func (p *ProgressLogger) AddTotalToProgress(n int32) {
 func (p *ProgressLogger) EventArchivedRepo(localDir string) {
 	p.statsArchived.Add(1)
 	if p.LogSyncedRepo {
-		p.Printer.Printf("%sarchived %s\n%s", ansiClearLine, localDir, ansiSaveCursorPosition)
+		p.Info("archived " + localDir)
+		return
 	}
 	p.PrintProgressLine()
 }
@@ -107,7 +108,8 @@ func (p *ProgressLogger) EventSyncedRepoError(localDir string) {
 func (p *ProgressLogger) EventUpdatedRepo(localDir string) {
 	p.statsComplete.Add(1)
 	if p.LogSyncedRepo {
-		p.Printer.Printf("%supdated %s\n%s", ansiClearLine, localDir, ansiSaveCursorPosition)
+		p.Info("updated " + localDir)
+		return
 	}
 	p.PrintProgressLine()
 }
@@ -115,7 +117,8 @@ func (p *ProgressLogger) EventUpdatedRepo(localDir string) {
 func (p *ProgressLogger) EventSkippedRepo(localDir string) {
 	p.statsComplete.Add(1)
 	if p.LogSyncedRepo {
-		p.Printer.Printf("%sskipped %s\n%s", ansiClearLine, localDir, ansiSaveCursorPosition)
+		p.Info("skipped " + localDir)
+		return
 	}
 	p.PrintProgressLine()
 }
@@ -134,43 +137,41 @@ func (p *ProgressLogger) EventIgnoredArchivedRepo(localDir string) {
 func (p *ProgressLogger) EventClonedRepo(localDir string) {
 	p.statsComplete.Add(1)
 	if p.LogSyncedRepo {
-		p.Printer.Printf("%scloned %s\n%s", ansiClearLine, localDir, ansiSaveCursorPosition)
+		p.Info("cloned " + localDir)
+		return
 	}
 	p.PrintProgressLine()
 }
 
 func (p *ProgressLogger) EndProgressLine(doneMsg string) {
-	p.doneMsg = fmt.Sprintf(" %s\n", doneMsg)
-	p.PrintProgressLine()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.printProgressLine(" " + doneMsg + "\n")
 	p.LogRealtimeProgress = false
 	p.stateProgressLineRunning = false
 }
 
-// InfoWithSignalInteruptRaceDelay is a special case of Info that is used to print
-// a message that might be interrupted by a signal interrupt. If the message
-// is a signal interrupt message, it will delay the message by 1s to avoid
-// prematurely spamming the terminal with multiple signal interrupt messages.
-func (p *ProgressLogger) InfoWithSignalInteruptRaceDelay(ctx context.Context, s string) {
-	if strings.HasSuffix(s, "signal: interrupt") {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return
-		}
+func (p *ProgressLogger) SetActivity(activity string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.activity = activity
+}
 
-		go func(s string) {
-			time.Sleep(1 * time.Second)
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return
-			}
-			p.Info(s)
-		}(s)
-
-		return
+func (p *ProgressLogger) ReportActivity(elapsed time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.activity != "" {
+		p.info(fmt.Sprintf("%s (%s elapsed)", p.activity, elapsed.Round(time.Second)))
 	}
-
-	p.Info(s)
 }
 
 func (p *ProgressLogger) Info(s string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.info(s)
+}
+
+func (p *ProgressLogger) info(s string) {
 	if !p.LogInfo {
 		return
 	}
@@ -182,19 +183,25 @@ func (p *ProgressLogger) Info(s string) {
 		lastChar = ansiSaveCursorPosition
 	}
 	p.Printer.Printf("%s%s\n%s", firstChar, s, lastChar)
-	p.PrintProgressLine()
+	p.printProgressLine("")
 }
 
 func (p *ProgressLogger) PrintProgressLine() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.printProgressLine("")
+}
+
+func (p *ProgressLogger) printProgressLine(suffix string) {
 	if p.LogRealtimeProgress {
 		total := p.statsTotal.Load()
-		if total > 0 {
+		if total > 0 || p.stateProgressLineRunning {
 			firstChar := ansiClearLine
 			if !p.stateProgressLineRunning {
 				firstChar = ansiSaveCursorPosition
 			}
 			p.stateProgressLineRunning = true
-			p.Printer.Printf("%sSyncing repos... %d/%d%s%s", firstChar, p.statsComplete.Load(), total, p.statsStr(), p.doneMsg)
+			p.Printer.Printf("%sSyncing repos... %d/%d%s%s", firstChar, p.statsComplete.Load(), total, p.statsStr(), suffix)
 		}
 	}
 }
