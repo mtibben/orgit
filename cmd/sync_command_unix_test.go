@@ -5,43 +5,88 @@ package cmd
 import (
 	"bufio"
 	"context"
-	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
 
 func TestCancelSyncCommandStopsHelpers(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	for _, test := range []struct{ name, trap string }{
+		{"graceful", ""},
+		{"ignores TERM", "trap '' TERM"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := syncShellCommand(ctx, `sh -c 'sh -c "$ORGIT_TEST_HELPER" & wait'`)
+			cmd.Env = append(cmd.Env, "ORGIT_TEST_HELPER="+test.trap+"\necho ready >&3\nexec sleep 60")
+
+			// A private descriptor stays open for the lifetime of the helper,
+			// even after the parent exits. Git's output streams are all closed.
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			defer writer.Close()
+			cmd.ExtraFiles = []*os.File{writer}
+			if err := reader.SetReadDeadline(time.Now().Add(6 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			writer.Close()
+			defer func() {
+				if t.Failed() {
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				}
+			}()
+			pipe := bufio.NewReader(reader)
+			if line, err := pipe.ReadString('\n'); line != "ready\n" || err != nil {
+				t.Fatalf("waiting for helper: %q, %v", line, err)
+			}
+			cancel()
+			if err := cmd.Wait(); err == nil {
+				t.Fatal("expected the interrupted command to fail")
+			}
+			if _, err := pipe.ReadByte(); err != io.EOF {
+				t.Fatalf("helper kept its descriptor open after cancellation: %v", err)
+			}
+		})
+	}
+}
+
+func TestSyncCommandHasNoControllingTerminal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	cmd := syncShellCommand(ctx, `sh -c 'trap "exit 1" TERM; sh -c "echo \$\$; exec sleep 60"; exit 0'`)
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
+	cmd := syncShellCommand(ctx, `sh -c 'if (exec </dev/tty) 2>/dev/null; then exit 1; fi'`)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("sync command could open the terminal: %v", err)
 	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+}
+
+func TestSyncReportsGitCredentialError(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_ASKPASS", "")
+	t.Setenv("SSH_ASKPASS", "")
+	t.Setenv("LC_ALL", "C")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c := getCmdContext{
+		WorkingDir:   t.TempDir(),
+		shellCommand: func(command string) *exec.Cmd { return syncShellCommand(ctx, command) },
+		CmdEchoFunc:  func(string, string) {},
+		Stdout:       io.Discard,
+		Stderr:       io.Discard,
 	}
-	var helperPID int
-	if _, err := fmt.Fscan(bufio.NewReader(out), &helperPID); err != nil {
-		t.Fatal(err)
-	}
-	helper, err := os.FindProcess(helperPID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer helper.Release()
-	cancel()
-	if err := cmd.Wait(); err == nil {
-		t.Fatal("expected the interrupted command to fail")
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for helper.Signal(syscall.Signal(0)) == nil {
-		if time.Now().After(deadline) {
-			_ = helper.Kill()
-			t.Fatal("helper still running after cancellation")
-		}
-		time.Sleep(10 * time.Millisecond)
+	err := c.echoEval(`sh -c 'printf "protocol=https\nhost=example.invalid\n\n" | git -c credential.helper= credential fill'`)
+	if err == nil || !strings.Contains(err.Error(), "terminal prompts disabled") {
+		t.Fatalf("expected Git's credential error, got %v", err)
 	}
 }

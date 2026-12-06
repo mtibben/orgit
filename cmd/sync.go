@@ -105,7 +105,7 @@ func runUntilInterrupted(ctx context.Context, logger *ProgressLogger, run func(c
 }
 
 func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy bool, logger *ProgressLogger) error {
-	repoPath, err := ParseRepoName(orgUrlStr)
+	repoPath, err := parseNamespace(orgUrlStr)
 	if err != nil {
 		return err
 	}

@@ -54,6 +54,8 @@ orgit list                               # List all local repos in the workspace
 
 ### Authentication
 
+On macOS and Linux, `orgit sync` runs Git jobs in parallel without a terminal. Configure an HTTPS credential helper or load your SSH key into an agent before syncing. For a new SSH host, run `git ls-remote <repository-url>` in your terminal to verify the host key.
+
 In order to use the `orgit sync` command, you'll need to use the GitHub or GitLab API. You can set up authentication for GitHub and GitLab using your `.netrc` file.
 
 For example:

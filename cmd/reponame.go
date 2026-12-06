@@ -28,41 +28,23 @@ func (r RepoName) GitUrl() string {
 	return fmt.Sprintf("https://%s.git", r.String())
 }
 
-// ParseRepoName parses a raw repository name into a RepoName struct
-// the rawName can be in the format of:
-//   - https://provider-tld/path.git
-//   - https://provider-tld/path
-//   - provider-tld/path
-var cloneUrlRe = regexp.MustCompile(`https?://(?P<host>[^/]+\.[^/]+)/(?P<path>.+)\.git`)
-var webUrlRe = regexp.MustCompile(`https?://(?P<host>[^/]+\.[^/]+)/(?P<path>.+)`)
-var nakedUrlRe = regexp.MustCompile(`(?P<host>[^/]+\.[^/]+)/(?P<path>.+)`)
+var workspacePathRe = regexp.MustCompile(`^(?:https?://)?([^/]+\.[^/]+)/(.+)$`)
 
+// parseNamespace preserves the entire group path, including a literal .git suffix.
+func parseNamespace(rawName string) (RepoName, error) {
+	parts := workspacePathRe.FindStringSubmatch(rawName)
+	if parts == nil {
+		return RepoName{}, fmt.Errorf("invalid repository name: %s", rawName)
+	}
+	return RepoName{Host: parts[1], Path: strings.Trim(path.Clean(parts[2]), "/")}, nil
+}
+
+// ParseRepoName accepts a workspace path, web URL, or HTTPS clone URL.
 func ParseRepoName(rawName string) (RepoName, error) {
-	matches := cloneUrlRe.FindStringSubmatch(rawName)
-	if len(matches) == 3 {
-		return RepoName{
-			Host: matches[1],
-			Path: strings.Trim(path.Clean(matches[2]), "/"),
-		}, nil
+	if strings.HasPrefix(rawName, "https://") || strings.HasPrefix(rawName, "http://") {
+		rawName = strings.TrimSuffix(strings.TrimRight(rawName, "/"), ".git")
 	}
-
-	matches = webUrlRe.FindStringSubmatch(rawName)
-	if len(matches) == 3 {
-		return RepoName{
-			Host: matches[1],
-			Path: strings.Trim(path.Clean(matches[2]), "/"),
-		}, nil
-	}
-
-	matches = nakedUrlRe.FindStringSubmatch(rawName)
-	if len(matches) == 3 {
-		return RepoName{
-			Host: matches[1],
-			Path: strings.Trim(path.Clean(matches[2]), "/"),
-		}, nil
-	}
-
-	return RepoName{}, fmt.Errorf("invalid repository name: %s", rawName)
+	return parseNamespace(rawName)
 }
 
 func MustParseRepoName(rawName string) RepoName {
