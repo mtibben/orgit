@@ -62,16 +62,17 @@ func (p genericRepoProvider) IsMatch(s string) bool {
 }
 
 func (p genericRepoProvider) NormaliseGitUrl(s string) string {
-	return p.appendPrefix + s + p.appendSuffix
+	return p.appendPrefix + strings.TrimRight(s, "/") + p.appendSuffix
 }
 
 type GithubRepoProvider struct {
 	genericRepoProvider
+	client *github.Client
 }
 
 func NewGithubRepoProvider() GithubRepoProvider {
 	return GithubRepoProvider{
-		genericRepoProvider{
+		genericRepoProvider: genericRepoProvider{
 			prefix:       "github.com/",
 			appendPrefix: "https://",
 			appendSuffix: ".git",
@@ -80,6 +81,9 @@ func NewGithubRepoProvider() GithubRepoProvider {
 }
 
 func (gh GithubRepoProvider) getClient(ctx context.Context) *github.Client {
+	if gh.client != nil {
+		return gh.client
+	}
 	githubToken := getNetrcPasswordForMachine("api.github.com")
 
 	if githubToken != "" {
@@ -104,12 +108,16 @@ func (gh GithubRepoProvider) GetRepo(ctx context.Context, repoUrl string) (Remot
 		return RemoteRepo{}, fmt.Errorf("error getting repo %s/%s: %w", owner, repo, err)
 	}
 
+	return githubRemoteRepo(r), nil
+}
+
+func githubRemoteRepo(repo *github.Repository) RemoteRepo {
 	return RemoteRepo{
-		RepoName:      MustParseRepoName(r.GetURL()),
-		CloneUrl:      r.GetCloneURL(),
-		IsArchived:    r.GetArchived(),
-		DefaultBranch: r.GetDefaultBranch(),
-	}, nil
+		RepoName:      MustParseRepoName(repo.GetCloneURL()),
+		CloneUrl:      repo.GetCloneURL(),
+		IsArchived:    repo.GetArchived(),
+		DefaultBranch: repo.GetDefaultBranch(),
+	}
 }
 
 func (gh GithubRepoProvider) ListRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
@@ -143,14 +151,8 @@ func (gh GithubRepoProvider) ListReposByUser(ctx context.Context, org string, in
 				if repo.GetArchived() && !includeArchived {
 					continue
 				}
-				r := RemoteRepo{
-					RepoName:      MustParseRepoName(repo.GetURL()),
-					CloneUrl:      repo.GetCloneURL(),
-					IsArchived:    repo.GetArchived(),
-					DefaultBranch: repo.GetDefaultBranch(),
-				}
 				select {
-				case remoteRepoChan <- r:
+				case remoteRepoChan <- githubRemoteRepo(repo):
 				case <-ctx.Done():
 					return ctx.Err()
 				}
@@ -185,14 +187,8 @@ func (gh GithubRepoProvider) ListReposByOrg(ctx context.Context, org string, inc
 				if repo.GetArchived() && !includeArchived {
 					continue
 				}
-				r := RemoteRepo{
-					RepoName:      MustParseRepoName(repo.GetURL()),
-					CloneUrl:      repo.GetCloneURL(),
-					IsArchived:    repo.GetArchived(),
-					DefaultBranch: repo.GetDefaultBranch(),
-				}
 				select {
-				case remoteRepoChan <- r:
+				case remoteRepoChan <- githubRemoteRepo(repo):
 				case <-ctx.Done():
 					return ctx.Err()
 				}
@@ -222,7 +218,8 @@ func getNetrcPasswordForMachine(machine string) string {
 
 type GitlabRepoProvider struct {
 	genericRepoProvider
-	host string
+	host   string
+	client *gitlab.Client
 }
 
 func NewGitlabRepoProvider(host string) GitlabRepoProvider {
@@ -237,6 +234,9 @@ func NewGitlabRepoProvider(host string) GitlabRepoProvider {
 }
 
 func (gl GitlabRepoProvider) getClient() (*gitlab.Client, error) {
+	if gl.client != nil {
+		return gl.client, nil
+	}
 	gitlabToken := getNetrcPasswordForMachine(gl.host)
 	options := []gitlab.ClientOptionFunc{gitlab.WithBaseURL("https://" + gl.host)}
 

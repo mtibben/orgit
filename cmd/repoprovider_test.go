@@ -5,11 +5,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/go-github/v57/github"
 	gitlab "github.com/xanzy/go-gitlab"
 )
 
@@ -90,7 +91,122 @@ func TestGitlabGroupPagination(t *testing.T) {
 	if err := gl.ListReposByOrg(context.Background(), client, "group", true, make(chan RemoteRepo)); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(pages, []string{"1", "3"}) {
+	if !slices.Equal(pages, []string{"1", "3"}) {
 		t.Errorf("requested pages %v, want [1 3]", pages)
+	}
+}
+
+func apiResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestGithubRepositoryDiscovery(t *testing.T) {
+	const project = `{
+		"url":"https://api.github.com/repos/team/project",
+		"html_url":"https://github.com/team/project",
+		"clone_url":"https://github.com/team/project.git",
+		"default_branch":"trunk"
+	}`
+	want := RemoteRepo{
+		RepoName:      RepoName{Host: "github.com", Path: "team/project"},
+		CloneUrl:      "https://github.com/team/project.git",
+		DefaultBranch: "trunk",
+	}
+	for _, kind := range []string{"orgs", "users"} {
+		t.Run(kind, func(t *testing.T) {
+			gh := NewGithubRepoProvider()
+			gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/orgs/team":
+					if kind == "users" {
+						return apiResponse(http.StatusNotFound, "{}"), nil
+					}
+					return apiResponse(http.StatusOK, "{}"), nil
+				case "/" + kind + "/team/repos":
+					switch r.URL.Query().Get("page") {
+					case "", "1":
+						resp := apiResponse(http.StatusOK, `[{"archived":true}]`)
+						resp.Header.Set("Link", "<https://api.github.com"+r.URL.Path+`?page=2>; rel="next"`)
+						return resp, nil
+					case "2":
+						return apiResponse(http.StatusOK, "["+project+"]"), nil
+					}
+				case "/repos/team/project":
+					return apiResponse(http.StatusOK, project), nil
+				}
+				t.Fatalf("unexpected request %s", r.URL)
+				return nil, nil
+			})})
+			repos := make(chan RemoteRepo, 2)
+			if err := gh.ListRepos(context.Background(), "team", false, repos); err != nil {
+				t.Fatal(err)
+			}
+			if len(repos) != 1 {
+				t.Fatalf("got %d repositories, want one active project", len(repos))
+			}
+			if got := <-repos; got != want {
+				t.Errorf("list returned %+v, want %+v", got, want)
+			}
+			got, err := gh.GetRepo(context.Background(), "team/project")
+			if err != nil || got != want {
+				t.Errorf("lookup returned %+v, %v, want %+v", got, err, want)
+			}
+		})
+	}
+}
+
+func TestGitlabUserFallbackAndLookup(t *testing.T) {
+	const project = `{
+		"web_url":"https://git.example.org/user/project",
+		"http_url_to_repo":"https://git.example.org/user/project.git",
+		"default_branch":"main"
+	}`
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/v4/groups/user/projects", "/api/v4/projects/user/missing":
+			return apiResponse(http.StatusNotFound, "{}"), nil
+		case "/api/v4/users/user/projects":
+			if r.URL.Query().Get("archived") != "false" {
+				t.Error("expected archived projects to be excluded")
+			}
+			return apiResponse(http.StatusOK, `[{"repository_access_level":"disabled"},`+project+"]"), nil
+		case "/api/v4/projects/user/project":
+			return apiResponse(http.StatusOK, project), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	})
+	gl := NewGitlabRepoProvider("git.example.org")
+	client, err := gitlab.NewClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gl.client = client
+	repos := make(chan RemoteRepo, 2)
+	if err := gl.ListRepos(context.Background(), "user", false, repos); err != nil {
+		t.Fatal(err)
+	}
+	if len(repos) != 1 {
+		t.Fatalf("got %d repositories, want one enabled project", len(repos))
+	}
+	want := RemoteRepo{
+		RepoName:      RepoName{Host: "git.example.org", Path: "user/project"},
+		CloneUrl:      "https://git.example.org/user/project.git",
+		DefaultBranch: "main",
+	}
+	if got := <-repos; got != want {
+		t.Errorf("list returned %+v, want %+v", got, want)
+	}
+	got, err := gl.GetRepo(context.Background(), "user/project")
+	if err != nil || got != want {
+		t.Errorf("lookup returned %+v, %v, want %+v", got, err, want)
+	}
+	if _, err := gl.GetRepo(context.Background(), "user/missing"); !errors.Is(err, ErrRepoNotFound) {
+		t.Errorf("missing repository returned %v, want ErrRepoNotFound", err)
 	}
 }
