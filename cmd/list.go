@@ -39,7 +39,7 @@ func doExecQuietWithOutput(dir string, shCmd string) (string, error) {
 	return singleLineOut, nil
 }
 
-func printDirs(baseDir, dir string, printFullPath, flagDirty bool) {
+func printDirs(output *syncprinter.Printer, baseDir, dir string, printFullPath, flagDirty bool) {
 	fullDir := filepath.Join(baseDir, dir)
 	if printFullPath {
 		dir = fullDir
@@ -52,14 +52,18 @@ func printDirs(baseDir, dir string, printFullPath, flagDirty bool) {
 		}
 
 		if len(out) > 0 {
-			fmt.Println(dir)
+			output.Println(dir)
 		}
 	} else {
-		fmt.Println(dir)
+		output.Println(dir)
 	}
 }
 
 func init() {
+	rootCmd.AddCommand(newListCommand())
+}
+
+func newListCommand() *cobra.Command {
 	var flagDirty bool
 	var printFullPath bool
 	var archived bool
@@ -70,6 +74,7 @@ func init() {
 		Long:  "List git repositories in DIR, or in the workspace path if DIR is not specified.",
 		Args:  cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
+			output := syncprinter.NewPrinter(cmd.OutOrStdout())
 			baseDir := getWorkspaceDir()
 			if archived {
 				baseDir = filepath.Join(baseDir, archiveDir)
@@ -81,7 +86,7 @@ func init() {
 				go func() {
 					defer wg.Done()
 
-					printDirs(baseDir, relativeDir, printFullPath, flagDirty)
+					printDirs(output, baseDir, relativeDir, printFullPath, flagDirty)
 				}()
 			})
 			wg.Wait()
@@ -91,7 +96,7 @@ func init() {
 	cmdList.Flags().BoolVar(&flagDirty, "dirty", false, "Filter by git directories with uncommitted changes")
 	cmdList.Flags().BoolVar(&printFullPath, "full-path", false, "Print the absolute path of each git directory")
 	cmdList.Flags().BoolVar(&archived, "archived", false, "List archived git directories")
-	rootCmd.AddCommand(cmdList)
+	return cmdList
 }
 
 func forEachGitDirIn(baseDir string, doFunc func(path string)) {
