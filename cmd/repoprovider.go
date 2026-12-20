@@ -13,7 +13,6 @@ import (
 
 	"github.com/google/go-github/v57/github"
 	netrc "github.com/jdx/go-netrc"
-	"github.com/sourcegraph/conc/pool"
 	gitlab "github.com/xanzy/go-gitlab"
 )
 
@@ -49,7 +48,7 @@ func RepoProviderFor(s string) (RepoProvider, error) {
 			return provider, nil
 		}
 	}
-	return nil, fmt.Errorf("no provider found for '%s'", s)
+	return nil, fmt.Errorf("unknown repository provider for %q. For self-hosted GitLab, add the hostname to GITLAB_HOSTS", s)
 }
 
 type genericRepoProvider struct {
@@ -150,7 +149,11 @@ func (gh GithubRepoProvider) ListReposByUser(ctx context.Context, org string, in
 					IsArchived:    repo.GetArchived(),
 					DefaultBranch: repo.GetDefaultBranch(),
 				}
-				remoteRepoChan <- r
+				select {
+				case remoteRepoChan <- r:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 
 			if resp.NextPage == 0 {
@@ -188,7 +191,11 @@ func (gh GithubRepoProvider) ListReposByOrg(ctx context.Context, org string, inc
 					IsArchived:    repo.GetArchived(),
 					DefaultBranch: repo.GetDefaultBranch(),
 				}
-				remoteRepoChan <- r
+				select {
+				case remoteRepoChan <- r:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 
 			if resp.NextPage == 0 {
@@ -231,7 +238,7 @@ func NewGitlabRepoProvider(host string) GitlabRepoProvider {
 
 func (gl GitlabRepoProvider) getClient() (*gitlab.Client, error) {
 	gitlabToken := getNetrcPasswordForMachine(gl.host)
-	options := []gitlab.ClientOptionFunc{}
+	options := []gitlab.ClientOptionFunc{gitlab.WithBaseURL("https://" + gl.host)}
 
 	if logLevelFlag == "debug" {
 		options = append(options, gitlab.WithCustomLogger(log.New(os.Stderr, "", log.LstdFlags)))
@@ -269,62 +276,16 @@ func (gl GitlabRepoProvider) ListReposByOrg(ctx context.Context, client *gitlab.
 		opt.Archived = gitlab.Ptr(false)
 	}
 
-	gitlabRequestPool := gl.newListReposWorkerPool(ctx)
-
-	noMoreResults := false
-	contextCancelled := false
-	for ; !contextCancelled && !noMoreResults; opt.Page++ {
-		thisIterationOpt := opt
-		gitlabRequestPool.Go(func(ctx context.Context) error {
-			if ctx.Err() != nil {
-				contextCancelled = true
-				return fmt.Errorf("context cancelled, not making request: %w", ctx.Err())
-			}
-			ps, resp, err := client.Groups.ListGroupProjects(org, &thisIterationOpt)
-			if err != nil {
-				return fmt.Errorf("error listing repos for org %s: %w", org, err)
-			}
-
-			for _, p := range ps {
-				if p.RepositoryAccessLevel == "disabled" {
-					continue
-				}
-
-				r := RemoteRepo{
-					RepoName:      MustParseRepoName(p.WebURL),
-					CloneUrl:      p.HTTPURLToRepo,
-					IsArchived:    p.Archived,
-					DefaultBranch: p.DefaultBranch,
-				}
-				remoteRepoChan <- r
-			}
-
-			if resp.NextPage == 0 {
-				noMoreResults = true
-			}
-
-			return nil
-		})
-	}
-
-	err := gitlabRequestPool.Wait()
-	if err != nil {
-		return fmt.Errorf("error during gitlab request: %w", err)
-	}
-
-	return nil
+	return listGitlabProjects(ctx, remoteRepoChan, func(page int) ([]*gitlab.Project, *gitlab.Response, error) {
+		opt.Page = page
+		return client.Groups.ListGroupProjects(org, &opt, gitlab.WithContext(ctx))
+	})
 }
 
 var defaultGitlabListOptions = gitlab.ListOptions{
 	PerPage: apiPageSize,
 	OrderBy: "id",
 	Sort:    "desc", // newest first, older repos have more chance of being archived
-	Page:    1,
-}
-
-// use a pool of 3 workers to pull down data from gitlab
-func (gl GitlabRepoProvider) newListReposWorkerPool(ctx context.Context) *pool.ContextPool {
-	return pool.New().WithMaxGoroutines(3).WithContext(ctx).WithCancelOnError().WithFirstError()
 }
 
 func (gl GitlabRepoProvider) ListReposByUser(ctx context.Context, client *gitlab.Client, user string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
@@ -336,50 +297,36 @@ func (gl GitlabRepoProvider) ListReposByUser(ctx context.Context, client *gitlab
 		opt.Archived = gitlab.Ptr(false)
 	}
 
-	gitlabRequestPool := gl.newListReposWorkerPool(ctx)
+	return listGitlabProjects(ctx, remoteRepoChan, func(page int) ([]*gitlab.Project, *gitlab.Response, error) {
+		opt.Page = page
+		return client.Projects.ListUserProjects(user, &opt, gitlab.WithContext(ctx))
+	})
+}
 
-	noMoreResults := false
-	contextCancelled := false
-	for ; !contextCancelled && !noMoreResults; opt.Page++ {
-		thisIterationOpt := opt
-		gitlabRequestPool.Go(func(ctx context.Context) error {
-			if ctx.Err() != nil {
-				contextCancelled = true
-				return fmt.Errorf("context cancelled, not making request: %w", ctx.Err())
+func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch func(int) ([]*gitlab.Project, *gitlab.Response, error)) error {
+	for page := 1; page != 0; {
+		projects, resp, err := fetch(page)
+		if err != nil {
+			return err
+		}
+		for _, project := range projects {
+			if project.RepositoryAccessLevel == "disabled" {
+				continue
 			}
-			ps, resp, err := client.Projects.ListUserProjects(user, &thisIterationOpt)
-			if err != nil {
-				return fmt.Errorf("error listing repos for user %s: %w", user, err)
+			repo := RemoteRepo{
+				RepoName:      MustParseRepoName(project.WebURL),
+				CloneUrl:      project.HTTPURLToRepo,
+				IsArchived:    project.Archived,
+				DefaultBranch: project.DefaultBranch,
 			}
-
-			for _, p := range ps {
-				if p.RepositoryAccessLevel == "disabled" {
-					continue
-				}
-
-				r := RemoteRepo{
-					RepoName:      MustParseRepoName(p.WebURL),
-					CloneUrl:      p.HTTPURLToRepo,
-					IsArchived:    p.Archived,
-					DefaultBranch: p.DefaultBranch,
-				}
-
-				remoteRepoChan <- r
+			select {
+			case repos <- repo:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
-
-			if resp.NextPage == 0 {
-				noMoreResults = true
-			}
-
-			return nil
-		})
+		}
+		page = resp.NextPage
 	}
-
-	err := gitlabRequestPool.Wait()
-	if err != nil {
-		return fmt.Errorf("error during gitlab request: %w", err)
-	}
-
 	return nil
 }
 
@@ -389,7 +336,7 @@ func (gl GitlabRepoProvider) GetRepo(ctx context.Context, repoName string) (Remo
 		return RemoteRepo{}, fmt.Errorf("error creating gitlab client: %w", err)
 	}
 
-	p, _, err := client.Projects.GetProject(repoName, nil)
+	p, _, err := client.Projects.GetProject(repoName, nil, gitlab.WithContext(ctx))
 	if errors.Is(err, gitlab.ErrNotFound) {
 		return RemoteRepo{}, ErrRepoNotFound
 	}

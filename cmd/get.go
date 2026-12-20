@@ -82,7 +82,7 @@ func newShellCmd(shCmd string) *exec.Cmd {
 }
 
 func (c *getCmdContext) doExec(shCmd string) (string, error) {
-	cmd := newShellCmd(shCmd)
+	cmd := c.shellCommand(shCmd)
 	cmd.Dir = c.WorkingDir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -107,14 +107,37 @@ func (c *getCmdContext) echoEvalf(shCmd string, a ...any) error {
 	return c.echoEval(fmt.Sprintf(shCmd, a...))
 }
 
+// Keep the end of Git's diagnostics when normal sync output is suppressed.
+// A failed clone may have written many progress messages before the error.
+type gitErrorOutput []byte
+
+func (out *gitErrorOutput) Write(data []byte) (int, error) {
+	const limit = 4096
+	n := len(data)
+	if n >= limit {
+		*out = append((*out)[:0], data[n-limit:]...)
+	} else {
+		drop := max(0, len(*out)+n-limit)
+		*out = append((*out)[drop:], data...)
+	}
+	return n, nil
+}
+
 func (c *getCmdContext) echoEval(shCmd string) error {
 	c.CmdEchoFunc(shCmd, c.WorkingDir)
-	cmd := newShellCmd(shCmd)
+	cmd := c.shellCommand(shCmd)
 	cmd.Dir = c.WorkingDir
 	cmd.Stdout = c.Stdout
 	cmd.Stderr = c.Stderr
+	var diagnostics gitErrorOutput
+	if c.Stderr == io.Discard {
+		cmd.Stderr = &diagnostics
+	}
 	err := cmd.Run()
 	if err != nil {
+		if message := strings.TrimSpace(string(diagnostics)); message != "" {
+			err = fmt.Errorf("%w: %s", err, message)
+		}
 		return fmt.Errorf("error executing '%s' in directory '%s': %w", shCmd, c.WorkingDir, err)
 	}
 	return nil
@@ -146,10 +169,11 @@ Arguments:
 				dir := getLocalDir(gitUrl)
 
 				getCmdContext := &getCmdContext{
-					Stdout:      os.Stdout,
-					Stderr:      os.Stderr,
-					CmdEchoFunc: func(cmd, dir string) { color.Cyan(" + %s", cmd) },
-					WorkingDir:  dir,
+					shellCommand: newShellCmd,
+					Stdout:       os.Stdout,
+					Stderr:       os.Stderr,
+					CmdEchoFunc:  func(cmd, dir string) { color.Cyan(" + %s", cmd) },
+					WorkingDir:   dir,
 				}
 				err = getCmdContext.doGet(gitUrl, branchOrCommit, update)
 				if err != nil {
@@ -166,10 +190,11 @@ Arguments:
 }
 
 type getCmdContext struct {
-	WorkingDir  string
-	Stdout      io.Writer
-	Stderr      io.Writer
-	CmdEchoFunc func(cmd, dir string)
+	shellCommand func(string) *exec.Cmd
+	WorkingDir   string
+	Stdout       io.Writer
+	Stderr       io.Writer
+	CmdEchoFunc  func(cmd, dir string)
 }
 
 func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update bool) error {

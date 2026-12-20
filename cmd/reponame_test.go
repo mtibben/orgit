@@ -72,3 +72,21 @@ func TestParseRepoName(t *testing.T) {
 		})
 	}
 }
+
+func TestDottedGitlabPaths(t *testing.T) {
+	for _, group := range []string{"acme/gitops.gitlab/team", "acme/tools.git"} {
+		for _, prefix := range []string{"https://", ""} {
+			name, err := parseNamespace(prefix + "gitlab.com/" + group)
+			if err != nil || name.String() != "gitlab.com/"+group {
+				t.Errorf("namespace %q: got %q, %v", group, name, err)
+			}
+		}
+	}
+	for _, suffix := range []string{"", ".git", ".git/"} {
+		const project = "gitlab.com/acme/gitops.gitlab/team/repo"
+		name, err := ParseRepoName("https://" + project + suffix)
+		if err != nil || name.String() != project {
+			t.Errorf("repository with suffix %q: got %q, %v", suffix, name, err)
+		}
+	}
+}
