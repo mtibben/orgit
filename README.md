@@ -80,6 +80,8 @@ orgit sync github.com/my-org             # Clone all repos from the remote org i
 orgit list                               # List all local repos in the workspace
 ```
 
+The first `@` separates the repository from the ref. For example, `orgit get github.com/example/project@topic/build@25%` checks out `topic/build@25%` in both text and JSON modes.
+
 ### Get the latest stable release
 
 ```shell

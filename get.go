@@ -41,20 +41,30 @@ func getGitUrl(origGitUrlStr string) (*url.URL, error) {
 	return gitUrl, nil
 }
 
-func parseArgsForGetCmd(projectUrl string) (gitUrl *url.URL, commitOrBranch string, err error) {
-	arg0parts := strings.Split(projectUrl, "@")
-	projectUrlStr := arg0parts[0]
-
-	if len(arg0parts) > 1 {
-		commitOrBranch = arg0parts[1]
+func parseGetArg(arg string, jsonOutput bool) (*url.URL, string, error) {
+	// Only the repository is a URL. Refs can contain literal % and @ characters.
+	location, ref, hasRef := strings.Cut(arg, "@")
+	if jsonOutput && (strings.Contains(arg, "?") || !safeJSONLocation(location, hasRef)) {
+		return nil, "", errInvalidRepoPath
 	}
-
-	gitUrl, err = getGitUrl(projectUrlStr)
+	repo, err := getGitUrl(location)
+	if jsonOutput && (err != nil || repo.User != nil) {
+		return nil, "", errInvalidRepoPath
+	}
 	if err != nil {
 		return nil, "", err
 	}
+	return repo, ref, nil
+}
 
-	return gitUrl, commitOrBranch, nil
+func safeJSONLocation(location string, hasRef bool) bool {
+	// An @ before the first path separator could introduce a host after
+	// credentials, even without a scheme. Never report that prefix as a path.
+	_, hostPath, hasScheme := strings.Cut(location, "://")
+	if !hasScheme {
+		hostPath = strings.TrimPrefix(location, "//")
+	}
+	return location != "" && (!hasRef || strings.Contains(hostPath, "/"))
 }
 
 func newShellCmd(shCmd string) *exec.Cmd {
@@ -135,7 +145,7 @@ Arguments:
 			// Argument errors still get Cobra's usage. Report runtime failures once.
 			cmd.SilenceErrors, cmd.SilenceUsage = true, true
 			for _, gitUrlArg := range args {
-				gitUrl, branchOrCommit, err := parseArgsForGetCmd(gitUrlArg)
+				gitUrl, branchOrCommit, err := parseGetArg(gitUrlArg, false)
 				if err != nil {
 					cmd.PrintErrln(err)
 					return err
@@ -169,7 +179,7 @@ Arguments:
 func getJSON(out io.Writer, args []string, update bool) error {
 	report := newJSONReport()
 	for i, arg := range args {
-		repo, ref, err := parseJSONGetArg(arg)
+		repo, ref, err := parseGetArg(arg, true)
 		if err != nil {
 			report.fail("invalid_repository", "", fmt.Sprintf("Invalid repository argument %d", i+1))
 			continue
@@ -196,29 +206,6 @@ func getJSON(out io.Writer, args []string, update bool) error {
 		report.Repositories = append(report.Repositories, result)
 	}
 	return report.write(out)
-}
-
-func parseJSONGetArg(arg string) (*url.URL, string, error) {
-	// Git refs can contain literal percent signs and additional @ characters.
-	// Only the repository portion follows URL escaping rules.
-	location, ref, hasRef := strings.Cut(arg, "@")
-	if location == "" || strings.Contains(arg, "?") {
-		return nil, "", errInvalidRepoPath
-	}
-	// An @ before the first path separator could introduce a host after
-	// credentials, even without a scheme. Never report that prefix as a path.
-	_, hostPath, hasScheme := strings.Cut(location, "://")
-	if !hasScheme {
-		hostPath = strings.TrimPrefix(location, "//")
-	}
-	if hasRef && !strings.Contains(hostPath, "/") {
-		return nil, "", errInvalidRepoPath
-	}
-	repo, err := getGitUrl(location)
-	if err != nil || repo.User != nil {
-		return nil, "", errInvalidRepoPath
-	}
-	return repo, ref, nil
 }
 
 func (c *getCmdContext) recordCheckout() {
@@ -309,18 +296,27 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 
 var errNoCommits = fmt.Errorf("no commits")
 
-func (c *getCmdContext) hasNoCommits() bool {
-	_, err := c.doExec(`git log -n 1`)
-	// Output saves Git's failure diagnostic on the wrapped ExitError.
+func gitExitedWith(err error, code int) bool {
 	var exitErr *exec.ExitError
-	return errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "does not have any commits yet")
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == code
+}
+
+// An unborn branch has a symbolic HEAD but no corresponding local branch ref.
+// Never infer this from a failed Git command's human-readable diagnostics.
+func (c *getCmdContext) hasUnbornBranch() bool {
+	ref, err := c.doExec("git symbolic-ref --quiet HEAD")
+	if err != nil || !strings.HasPrefix(ref, "refs/heads/") {
+		return false
+	}
+	_, err = c.doExec("git show-ref --verify --quiet " + shellArg(ref))
+	return gitExitedWith(err, 1)
 }
 
 func (c *getCmdContext) getDefaultBranchName() (string, error) {
 	const readHead = "git symbolic-ref refs/remotes/origin/HEAD"
 	head, err := c.doExec(readHead)
 	if err != nil {
-		if c.hasNoCommits() {
+		if c.hasUnbornBranch() {
 			return "", errNoCommits
 		}
 		// Git's set-head message varies by version and locale. Read the
@@ -337,13 +333,17 @@ func (c *getCmdContext) getDefaultBranchName() (string, error) {
 }
 
 func (c *getCmdContext) isDetachedHead() (bool, error) {
-	out, err := c.doExec(`git rev-parse --abbrev-ref --symbolic-full-name HEAD`)
+	head, err := c.doExec("git rev-parse --verify --quiet --symbolic-full-name HEAD")
 	if err != nil {
-		if c.hasNoCommits() {
-			return false, errNoCommits
-		}
+		return false, err
 	}
-	return out == "HEAD", nil
+	if head == "HEAD" {
+		return true, nil
+	}
+	if !strings.HasPrefix(head, "refs/heads/") {
+		return false, fmt.Errorf("unexpected HEAD ref %q", head)
+	}
+	return false, nil
 }
 
 func (c *getCmdContext) fixRemoteConfig(gitUrl *url.URL) error {
@@ -364,9 +364,6 @@ func (c *getCmdContext) fixRemoteConfig(gitUrl *url.URL) error {
 func (c *getCmdContext) stash() error {
 	err := c.echoEval(`git stash push --include-untracked --message "orgit"`)
 	if err != nil {
-		if c.hasNoCommits() {
-			return errNoCommits
-		}
 		return fmt.Errorf("error stashing uncommitted changes: %w", err)
 	}
 
@@ -412,8 +409,16 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 		return fmt.Errorf("error fetching origin: %w", err)
 	}
 
-	if c.hasNoCommits() {
-		return errNoCommits
+	isDetachedHead, err := c.isDetachedHead()
+	if err != nil {
+		// Only skip an unborn branch before making worktree changes.
+		if gitExitedWith(err, 1) && c.hasUnbornBranch() {
+			return errNoCommits
+		}
+		return fmt.Errorf("error checking if HEAD is detached: %w", err)
+	}
+	if isDetachedHead {
+		return fmt.Errorf("can't update '%s', HEAD is detached", c.workingDir)
 	}
 
 	if branchOrCommit == "" {
@@ -421,15 +426,6 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 		if err != nil {
 			return fmt.Errorf("error getting default branch name: %w", err)
 		}
-	}
-
-	// don't want to clobber a git repo in a detached state
-	isDetachedHead, err := c.isDetachedHead()
-	if err != nil {
-		return fmt.Errorf("error checking if HEAD is detached: %w", err)
-	}
-	if isDetachedHead {
-		return fmt.Errorf("can't update '%s', HEAD is detached", c.workingDir)
 	}
 
 	// optimistically stash any uncommitted changes

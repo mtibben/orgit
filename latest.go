@@ -67,7 +67,11 @@ func (c *getCmdContext) refOutput(command string) (string, error) {
 // Only leave a detached checkout when its commit remains reachable via
 // a local release tag that the remote also advertises.
 func (c *getCmdContext) detachedTags() (map[string]bool, error) {
-	if _, err := c.doExec("git symbolic-ref --quiet HEAD"); err == nil {
+	detached, err := c.isDetachedHead()
+	if err != nil {
+		return nil, fmt.Errorf("checking HEAD before release lookup: %w", err)
+	}
+	if !detached {
 		return nil, nil
 	}
 	out, err := c.refOutput("git for-each-ref --points-at=HEAD --format='%(objectname)%09%(refname)' refs/tags")

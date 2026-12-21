@@ -45,16 +45,12 @@ func TestLatestRelease(t *testing.T) {
 	}
 }
 
-func latestContext(dir string) getCmdContext {
-	return getCmdContext{workingDir: dir, shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stdout: io.Discard, stderr: io.Discard}
-}
-
 func TestLatestOutputFailureBeforeClone(t *testing.T) {
 	gitWorkspace(t)
 	repo := mustParseGitRepo("https://git.example.org/team/project.git")
 	remote := localRemote(t, repo.String())
 	git(t, remote, "tag", "v1.0.0")
-	c := latestContext(getLocalDir(repo))
+	c := testGetContext(getLocalDir(repo))
 	c.stdout = brokenOutput{}
 	if err := c.doGet(repo, "latest", false); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("expected output failure, got %v", err)
@@ -76,7 +72,7 @@ func TestGetLatestCloneAndUpdate(t *testing.T) {
 	git(t, remote, "tag", "latest")
 
 	dir := getLocalDir(repo)
-	c := latestContext(dir)
+	c := testGetContext(dir)
 	var output bytes.Buffer
 	c.stdout = &output
 	if err := c.doGet(repo, "latest", false); err != nil {
@@ -135,7 +131,7 @@ func TestGetLatestFailedCloneCanRetry(t *testing.T) {
 			gitWorkspace(t)
 			repo := mustParseGitRepo("https://git.example.org/team/project.git")
 			remote := localRemote(t, repo.String())
-			c := latestContext(getLocalDir(repo))
+			c := testGetContext(getLocalDir(repo))
 			valid := git(t, remote, "rev-parse", "HEAD")
 			git(t, remote, "tag", "v1.0.0")
 			switch tc {
@@ -182,7 +178,7 @@ func TestGetLatestPreservesConcurrentDestination(t *testing.T) {
 	repo := mustParseGitRepo("https://git.example.org/team/project.git")
 	remote := localRemote(t, repo.String())
 	git(t, remote, "tag", "v1.0.0")
-	c := latestContext(getLocalDir(repo))
+	c := testGetContext(getLocalDir(repo))
 	notes := filepath.Join(c.workingDir, "notes")
 	c.cmdEchoFunc = func(cmd, dir string) {
 		if strings.HasPrefix(cmd, "git checkout ") {
@@ -202,7 +198,7 @@ func TestGetLatestNoRelease(t *testing.T) {
 	remote := localRemote(t, repo.String())
 	git(t, remote, "tag", "v3.0.0-rc.1")
 	git(t, remote, "tag", "release")
-	c := latestContext(getLocalDir(repo))
+	c := testGetContext(getLocalDir(repo))
 	if err := c.doGet(repo, "latest", false); err == nil || !strings.Contains(err.Error(), "no stable") {
 		t.Fatalf("expected no release, got %v", err)
 	}
@@ -223,7 +219,7 @@ func TestGetLatestProtectsDetachedCommits(t *testing.T) {
 	repo := mustParseGitRepo("https://git.example.org/team/project.git")
 	remote := localRemote(t, repo.String())
 	git(t, remote, "tag", "v1.0.0")
-	c := latestContext(getLocalDir(repo))
+	c := testGetContext(getLocalDir(repo))
 	if err := c.doGet(repo, "latest", false); err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +245,7 @@ func TestLatestOnlyResolvesExplicitGetRequests(t *testing.T) {
 	repo := mustParseGitRepo("https://git.example.org/team/project.git")
 	remote := localRemote(t, repo.String())
 	git(t, remote, "branch", "latest")
-	c := latestContext(getLocalDir(repo))
+	c := testGetContext(getLocalDir(repo))
 	c.shellCommand = func(cmd string) *exec.Cmd {
 		if strings.Contains(cmd, "ls-remote") || strings.Contains(cmd, "for-each-ref") {
 			t.Fatalf("unexpected tag discovery: %s", cmd)
@@ -279,7 +275,7 @@ func TestGetLatestUpdateFromBranch(t *testing.T) {
 	release := git(t, remote, "rev-parse", "HEAD")
 	git(t, remote, "commit", "--allow-empty", "-m", "development")
 	git(t, remote, "tag", "v10.0.0")
-	c := latestContext(getLocalDir(repo))
+	c := testGetContext(getLocalDir(repo))
 	if err := c.doGet(repo, "", false); err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +301,7 @@ func TestGetLatestRejectsUnsafeUpdate(t *testing.T) {
 			gitWorkspace(t)
 			repo := mustParseGitRepo("https://git.example.org/team/project.git")
 			remote := localRemote(t, repo.String())
-			c := latestContext(getLocalDir(repo))
+			c := testGetContext(getLocalDir(repo))
 			if err := c.doGet(repo, "", false); err != nil {
 				t.Fatal(err)
 			}
@@ -352,7 +348,7 @@ func TestGetLatestSubmoduleURLChange(t *testing.T) {
 	git(t, remote, "submodule", "add", oldLib, "lib")
 	git(t, remote, "commit", "-m", "initial library")
 	git(t, remote, "tag", "1.0.0")
-	c := latestContext(getLocalDir(repo))
+	c := testGetContext(getLocalDir(repo))
 	if err := c.doGet(repo, "latest", false); err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +379,7 @@ func TestGetLatestNestedSubmoduleURLChange(t *testing.T) {
 			git(t, remote, "submodule", "add", parent, "parent lib")
 			git(t, remote, "commit", "-m", "initial parent")
 			git(t, remote, "tag", "1.0.0")
-			c := latestContext(getLocalDir(repo))
+			c := testGetContext(getLocalDir(repo))
 			if err := c.doGet(repo, "latest", false); err != nil {
 				t.Fatal(err)
 			}

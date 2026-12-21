@@ -82,15 +82,19 @@ func localRemote(t *testing.T, cloneURL string) string {
 	return dir
 }
 
-func getProject(t *testing.T, repo *url.URL, update bool) error {
-	t.Helper()
-	c := getCmdContext{
-		workingDir:   getLocalDir(repo),
+func testGetContext(dir string) getCmdContext {
+	return getCmdContext{
+		workingDir:   dir,
 		shellCommand: newShellCmd,
 		cmdEchoFunc:  func(string, string) {},
 		stdout:       io.Discard,
 		stderr:       io.Discard,
 	}
+}
+
+func getProject(t *testing.T, repo *url.URL, update bool) error {
+	t.Helper()
+	c := testGetContext(getLocalDir(repo))
 	return c.doGet(repo, "", update)
 }
 
@@ -163,6 +167,103 @@ func TestDefaultBranchEmptyRepository(t *testing.T) {
 	c := getCmdContext{workingDir: dir, shellCommand: newShellCmd}
 	if _, err := c.getDefaultBranchName(); !errors.Is(err, errNoCommits) {
 		t.Fatalf("expected no commits, got %v", err)
+	}
+}
+
+func TestUpdateUnbornBranchWithoutDiagnostics(t *testing.T) {
+	gitWorkspace(t)
+	repo := mustParseGitRepo("https://git.example.org/team/project.git")
+	remote := t.TempDir()
+	git(t, remote, "init", "-b", "trunk")
+	git(t, remote, "config", "--global", "url."+remote+".insteadOf", repo.String())
+	if err := getProject(t, repo, false); err != nil {
+		t.Fatal(err)
+	}
+	c := testGetContext(getLocalDir(repo))
+	// Git's human-readable diagnostics may be translated or unavailable.
+	c.shellCommand = func(command string) *exec.Cmd {
+		return newShellCmd(command + " 2>/dev/null")
+	}
+	if _, err := c.getDefaultBranchName(); !errors.Is(err, errNoCommits) {
+		t.Errorf("default branch lookup: got %v, want no commits", err)
+	}
+	if err := c.doUpdate(repo, "trunk"); !errors.Is(err, errNoCommits) {
+		t.Errorf("update: got %v, want no commits", err)
+	}
+}
+
+func TestUpdateUnresolvedHeadWithExistingBranch(t *testing.T) {
+	gitWorkspace(t)
+	repo := mustParseGitRepo("https://git.example.org/team/project.git")
+	localRemote(t, repo.String())
+	if err := getProject(t, repo, false); err != nil {
+		t.Fatal(err)
+	}
+	c := testGetContext(getLocalDir(repo))
+	c.shellCommand = func(command string) *exec.Cmd {
+		if strings.HasPrefix(command, "git rev-parse ") {
+			return newShellCmd("exit 1")
+		}
+		return newShellCmd(command)
+	}
+	// An unresolved HEAD alone doesn't prove the branch is unborn.
+	var exitErr *exec.ExitError
+	if err := c.doGet(repo, "trunk", true); !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected the revision lookup error, got %v", err)
+	}
+}
+
+func TestUpdateStopsOnHeadInspectionFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, ref     string
+		afterCheckout bool
+	}{
+		{"before stash", "trunk", false},
+		{"before merge", "trunk", true},
+		{"before release lookup", "latest", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gitWorkspace(t)
+			repo := mustParseGitRepo("https://git.example.org/team/project.git")
+			remote := localRemote(t, repo.String())
+			git(t, remote, "tag", "v1.0.0")
+			if err := getProject(t, repo, false); err != nil {
+				t.Fatal(err)
+			}
+			dir := getLocalDir(repo)
+			if !tc.afterCheckout {
+				git(t, dir, "checkout", "--detach", "HEAD")
+				writeFile(t, filepath.Join(dir, "tracked"), "keep")
+			}
+			c := testGetContext(dir)
+			checkedOut := false
+			c.shellCommand = func(command string) *exec.Cmd {
+				if strings.HasPrefix(command, "git checkout ") {
+					checkedOut = true
+				}
+				if checkedOut == tc.afterCheckout && strings.Contains(command, "--symbolic-full-name") {
+					return newShellCmd("exit 128")
+				}
+				if strings.HasPrefix(command, "git merge ") || strings.HasPrefix(command, "git ls-remote ") {
+					t.Errorf("unexpected command after failed HEAD check: %s", command)
+				}
+				return newShellCmd(command)
+			}
+			err := c.doGet(repo, tc.ref, true)
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 128 {
+				t.Errorf("expected HEAD inspection failure, got %v", err)
+			}
+			if checkedOut != tc.afterCheckout {
+				t.Errorf("checkout attempted = %t, want %t", checkedOut, tc.afterCheckout)
+			}
+			if !tc.afterCheckout {
+				checkFile(t, filepath.Join(dir, "tracked"), "keep")
+				if got := git(t, dir, "stash", "list"); got != "" {
+					t.Errorf("unexpected stash: %s", got)
+				}
+			}
+		})
 	}
 }
 
