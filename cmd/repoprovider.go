@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -23,6 +24,8 @@ var KnownGitProviders = []RepoProvider{
 }
 
 var ErrRepoNotFound = errors.New("repo not found")
+var errInvalidRepoPath = errors.New("invalid repository path")
+var errRepoVisibilityUnknown = errors.New("anonymous GitHub lookup cannot distinguish missing and private repositories")
 
 func init() {
 	glabHosts := strings.Split(os.Getenv("GITLAB_HOSTS"), ",")
@@ -93,18 +96,23 @@ func (gh GithubRepoProvider) getClient(ctx context.Context) *github.Client {
 	return github.NewClient(nil)
 }
 
-func (gh GithubRepoProvider) GetRepo(ctx context.Context, repoUrl string) (RemoteRepo, error) {
-	client := gh.getClient(ctx)
-	repoParts := strings.Split(repoUrl, "/")
-	if len(repoParts) < 2 {
-		return RemoteRepo{}, fmt.Errorf("invalid github repo url '%s'", repoUrl)
+func (gh GithubRepoProvider) GetRepo(ctx context.Context, repoPath string) (RemoteRepo, error) {
+	// GitHub has no subgroups. Taking the last two components of a nested
+	// checkout would query a different owner and could imply a false move.
+	owner, repo, ok := strings.Cut(repoPath, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return RemoteRepo{}, fmt.Errorf("%w for GitHub: %q", errInvalidRepoPath, repoPath)
 	}
 
-	owner := repoParts[len(repoParts)-2]
-	repo := repoParts[len(repoParts)-1]
-
-	r, _, err := client.Repositories.Get(ctx, owner, repo)
+	r, resp, err := gh.getClient(ctx).Repositories.Get(ctx, owner, repo)
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			// Git may have access over SSH even when the API request was anonymous.
+			if resp.Request == nil || resp.Request.Header.Get("Authorization") == "" {
+				return RemoteRepo{}, errRepoVisibilityUnknown
+			}
+			return RemoteRepo{}, ErrRepoNotFound
+		}
 		return RemoteRepo{}, fmt.Errorf("error getting repo %s/%s: %w", owner, repo, err)
 	}
 
@@ -122,9 +130,12 @@ func githubRemoteRepo(repo *github.Repository) RemoteRepo {
 
 func (gh GithubRepoProvider) ListRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
 	client := gh.getClient(ctx)
-	_, _, err := client.Organizations.Get(ctx, org)
+	_, resp, err := client.Organizations.Get(ctx, org)
 	if err == nil {
 		return gh.ListReposByOrg(ctx, org, includeArchived, remoteRepoChan)
+	}
+	if resp == nil || resp.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("couldn't look up GitHub organization %q: %w", org, err)
 	}
 
 	return gh.ListReposByUser(ctx, org, includeArchived, remoteRepoChan)
@@ -252,6 +263,8 @@ func (gl GitlabRepoProvider) getClient() (*gitlab.Client, error) {
 	return client, nil
 }
 
+var errGitlabGroupNotFound = errors.New("GitLab group not found")
+
 func (gl GitlabRepoProvider) ListRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
 	client, err := gl.getClient()
 	if err != nil {
@@ -259,7 +272,7 @@ func (gl GitlabRepoProvider) ListRepos(ctx context.Context, org string, includeA
 	}
 
 	err = gl.ListReposByOrg(ctx, client, org, includeArchived, remoteRepoChan)
-	if errors.Is(err, gitlab.ErrNotFound) {
+	if errors.Is(err, errGitlabGroupNotFound) {
 		return gl.ListReposByUser(ctx, client, org, includeArchived, remoteRepoChan)
 	}
 
@@ -278,7 +291,12 @@ func (gl GitlabRepoProvider) ListReposByOrg(ctx context.Context, client *gitlab.
 
 	return listGitlabProjects(ctx, remoteRepoChan, func(page int) ([]*gitlab.Project, *gitlab.Response, error) {
 		opt.Page = page
-		return client.Groups.ListGroupProjects(org, &opt, gitlab.WithContext(ctx))
+		projects, resp, err := client.Groups.ListGroupProjects(org, &opt, gitlab.WithContext(ctx))
+		// A missing later page means we have an incomplete group listing.
+		if page == 1 && errors.Is(err, gitlab.ErrNotFound) {
+			return nil, nil, errGitlabGroupNotFound
+		}
+		return projects, resp, err
 	})
 }
 

@@ -2,17 +2,38 @@ package cmd
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestHasAlreadyProcessedRepo(t *testing.T) {
-	tidyAction := TidyAction{
-		remoteRepos: []string{
-			"gitlab.com/example/path1/path2",
-		},
+func TestIgnoreDirectoryRules(t *testing.T) {
+	w := t.TempDir()
+	t.Setenv("ORGIT_WORKSPACE", w)
+	writeFile(t, filepath.Join(w, ".orgitignore"), "build/\r\nkeep\n!keep/\ncache/\n!cache\n")
+	patterns := getIgnorePatterns()
+	for _, tc := range []struct {
+		name      string
+		file, dir bool
+	}{
+		{"team/build", false, true},
+		{"team/build/output", true, true},
+		{"team/keep", true, false},
+		{"team/cache", false, false},
+	} {
+		if got := patterns.files.MatchesPath(tc.name); got != tc.file {
+			t.Errorf("file %s ignored = %v, want %v", tc.name, got, tc.file)
+		}
+		if got := patterns.dirs.MatchesPath(tc.name); got != tc.dir {
+			t.Errorf("directory %s ignored = %v, want %v", tc.name, got, tc.dir)
+		}
 	}
+}
+
+func TestProtectedRepositoryPaths(t *testing.T) {
+	paths := tidyPaths{roots: make(map[string]bool), parents: make(map[string]bool)}
+	paths.protect("gitlab.com/example/path1/path2")
 
 	tests := []struct {
 		filename string
@@ -29,9 +50,9 @@ func TestHasAlreadyProcessedRepo(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		result := tidyAction.HasAlreadyProcessedRepo(test.filename)
+		result := paths.contains(test.filename)
 		if result != test.expected {
-			t.Errorf("HasAlreadyProcessedRepo(%s) returned %v, expected %v", test.filename, result, test.expected)
+			t.Errorf("contains(%s) returned %v, expected %v", test.filename, result, test.expected)
 		}
 	}
 }
