@@ -28,6 +28,8 @@ Note that `orgit` always uses:
  - `origin` as the default remote
  - `https` as the git transport. To use SSH instead, override the URL in your `.gitconfig` (see example below)
 
+When GitLab reports the total page count, `orgit sync` fetches up to three pages at once. Otherwise it follows the next page indicated by GitLab. With `--tidy`, orgit checks up to eight local checkouts at a time for remote moves and validates the full plan before moving any files.
+
 During `orgit sync`, the live counter tracks finished operations, including archives and failures. The final summary lists how many repositories were cloned, updated, skipped, archived or failed. Skipped repositories count toward the summary total only. Repositories excluded by `.orgitignore` and archived repositories without a local checkout are left out of both totals.
 
 If you cancel a sync, the summary shows unfinished operations separately. Use `--log-level quiet` to suppress the summary.

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/google/go-github/v57/github"
 	netrc "github.com/jdx/go-netrc"
@@ -47,7 +48,23 @@ type RepoProvider interface {
 
 func RepoProviderFor(s string) (RepoProvider, error) {
 	for _, provider := range KnownGitProviders {
-		if provider.IsMatch(s) {
+		if !provider.IsMatch(s) {
+			continue
+		}
+		// Share connections and rate limits between discovery and tidy, but
+		// keep credentials local to this sync instead of caching them globally.
+		switch p := provider.(type) {
+		case GithubRepoProvider:
+			p.client = p.getClient()
+			return p, nil
+		case GitlabRepoProvider:
+			client, err := p.getClient()
+			if err != nil {
+				return nil, err
+			}
+			p.client = client
+			return p, nil
+		default:
 			return provider, nil
 		}
 	}
@@ -83,14 +100,14 @@ func NewGithubRepoProvider() GithubRepoProvider {
 	}
 }
 
-func (gh GithubRepoProvider) getClient(ctx context.Context) *github.Client {
+func (gh GithubRepoProvider) getClient() *github.Client {
 	if gh.client != nil {
 		return gh.client
 	}
 	githubToken := getNetrcPasswordForMachine("api.github.com")
 
 	if githubToken != "" {
-		return github.NewTokenClient(ctx, githubToken)
+		return github.NewClient(nil).WithAuthToken(githubToken)
 	}
 
 	return github.NewClient(nil)
@@ -104,7 +121,7 @@ func (gh GithubRepoProvider) GetRepo(ctx context.Context, repoPath string) (Remo
 		return RemoteRepo{}, fmt.Errorf("%w for GitHub: %q", errInvalidRepoPath, repoPath)
 	}
 
-	r, resp, err := gh.getClient(ctx).Repositories.Get(ctx, owner, repo)
+	r, resp, err := gh.getClient().Repositories.Get(ctx, owner, repo)
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			// Git may have access over SSH even when the API request was anonymous.
@@ -129,7 +146,7 @@ func githubRemoteRepo(repo *github.Repository) RemoteRepo {
 }
 
 func (gh GithubRepoProvider) ListRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
-	client := gh.getClient(ctx)
+	client := gh.getClient()
 	_, resp, err := client.Organizations.Get(ctx, org)
 	if err == nil {
 		return gh.ListReposByOrg(ctx, org, includeArchived, remoteRepoChan)
@@ -142,7 +159,7 @@ func (gh GithubRepoProvider) ListRepos(ctx context.Context, org string, includeA
 }
 
 func (gh GithubRepoProvider) ListReposByUser(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
-	client := gh.getClient(ctx)
+	client := gh.getClient()
 	opt := &github.RepositoryListByUserOptions{
 		ListOptions: github.ListOptions{
 			PerPage: apiPageSize,
@@ -178,7 +195,7 @@ func (gh GithubRepoProvider) ListReposByUser(ctx context.Context, org string, in
 }
 
 func (gh GithubRepoProvider) ListReposByOrg(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
-	client := gh.getClient(ctx)
+	client := gh.getClient()
 	opt := &github.RepositoryListByOrgOptions{
 		ListOptions: github.ListOptions{
 			PerPage: apiPageSize,
@@ -289,9 +306,10 @@ func (gl GitlabRepoProvider) ListReposByOrg(ctx context.Context, client *gitlab.
 		opt.Archived = gitlab.Ptr(false)
 	}
 
-	return listGitlabProjects(ctx, remoteRepoChan, func(page int) ([]*gitlab.Project, *gitlab.Response, error) {
-		opt.Page = page
-		projects, resp, err := client.Groups.ListGroupProjects(org, &opt, gitlab.WithContext(ctx))
+	return listGitlabProjects(ctx, remoteRepoChan, func(ctx context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
+		options := opt
+		options.Page = page
+		projects, resp, err := client.Groups.ListGroupProjects(org, &options, gitlab.WithContext(ctx))
 		// A missing later page means we have an incomplete group listing.
 		if page == 1 && errors.Is(err, gitlab.ErrNotFound) {
 			return nil, nil, errGitlabGroupNotFound
@@ -315,19 +333,67 @@ func (gl GitlabRepoProvider) ListReposByUser(ctx context.Context, client *gitlab
 		opt.Archived = gitlab.Ptr(false)
 	}
 
-	return listGitlabProjects(ctx, remoteRepoChan, func(page int) ([]*gitlab.Project, *gitlab.Response, error) {
-		opt.Page = page
-		return client.Projects.ListUserProjects(user, &opt, gitlab.WithContext(ctx))
+	return listGitlabProjects(ctx, remoteRepoChan, func(ctx context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
+		options := opt
+		options.Page = page
+		return client.Projects.ListUserProjects(user, &options, gitlab.WithContext(ctx))
 	})
 }
 
-func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch func(int) ([]*gitlab.Project, *gitlab.Response, error)) error {
-	for page := 1; page != 0; {
-		projects, resp, err := fetch(page)
-		if err != nil {
-			return err
+const gitlabPageLimit = 3
+
+type gitlabPage struct {
+	projects []*gitlab.Project
+	response *gitlab.Response
+}
+
+type fetchGitlabPage func(context.Context, int) ([]*gitlab.Project, *gitlab.Response, error)
+
+func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch fetchGitlabPage) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	var requests sync.WaitGroup
+	defer func() {
+		cancel(nil)
+		requests.Wait()
+	}()
+
+	// Each request owns a buffered result slot. Consume slots in page order
+	// so a slow response cannot cause unbounded read-ahead or reorder repos.
+	var pending []<-chan gitlabPage
+	for page, last := 1, 1; page != 0; {
+		for len(pending) < gitlabPageLimit && page+len(pending) <= last {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			number := page + len(pending)
+			result := make(chan gitlabPage, 1)
+			pending = append(pending, result)
+			requests.Add(1)
+			go func() {
+				defer requests.Done()
+				projects, resp, err := fetch(ctx, number)
+				if err != nil {
+					cancel(err)
+					return
+				}
+				result <- gitlabPage{projects, resp}
+			}()
 		}
-		for _, project := range projects {
+
+		var current gitlabPage
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case current = <-pending[0]:
+			pending = pending[1:]
+		}
+		next := current.response.NextPage
+		// Fail closed rather than let tidy act on a partial listing.
+		last = max(last, current.response.TotalPages)
+		if (next != 0 && next <= page) || (page < last && next != page+1) {
+			return fmt.Errorf("inconsistent GitLab pagination after page %d (next %d)", page, next)
+		}
+		for _, project := range current.projects {
 			if project.RepositoryAccessLevel == "disabled" {
 				continue
 			}
@@ -340,12 +406,14 @@ func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch func
 			select {
 			case repos <- repo:
 			case <-ctx.Done():
-				return ctx.Err()
+				return context.Cause(ctx)
 			}
 		}
-		page = resp.NextPage
+		// GitLab can omit the total. In that case only the explicit next
+		// page is known to exist, and page numbers need not be contiguous.
+		page, last = next, max(next, last)
 	}
-	return nil
+	return context.Cause(ctx)
 }
 
 func (gl GitlabRepoProvider) GetRepo(ctx context.Context, repoName string) (RemoteRepo, error) {

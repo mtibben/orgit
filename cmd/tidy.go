@@ -10,7 +10,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/sourcegraph/conc/pool"
 )
+
+const tidyLookupLimit = 8
+
+type tidyLookup struct {
+	name, target string
+	err          error
+}
 
 type workspaceMove struct {
 	from, to string // slash-separated paths relative to the workspace
@@ -67,6 +76,10 @@ func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider 
 
 	// Search even apparently obsolete subgroups for nested repositories.
 	// Delay deciding which directories can move until every lookup succeeds.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	workers := pool.New().WithMaxGoroutines(tidyLookupLimit)
+	var lookups []*tidyLookup
 	var candidates []string
 	err := fs.WalkDir(workspace, root, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -115,39 +128,51 @@ func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider 
 			return fs.SkipDir
 		}
 
-		target, err := lookupMove(ctx, provider, name)
-		if errors.Is(err, errRepoVisibilityUnknown) {
-			logger.Info(fmt.Sprintf("Keeping %q: %v", name, errRepoVisibilityUnknown))
-			keep.protect(name)
-			return fs.SkipDir
-		}
-		if errors.Is(err, errInvalidRepoPath) {
-			keep.protect(name)
-			return fs.SkipDir
-		}
-		if errors.Is(err, ErrRepoNotFound) {
-			// Check before collapsing a missing checkout into its parent.
-			if err := checkLinkedWorktrees(dir); err != nil {
-				return err
+		// Keep the candidate in walk order, including when it is missing.
+		// Only the walk and the ordered pass below mutate the plan.
+		candidates = append(candidates, name)
+		lookup := &tidyLookup{name: name}
+		lookups = append(lookups, lookup)
+		workers.Go(func() {
+			if ctx.Err() != nil {
+				return
 			}
-			candidates = append(candidates, name)
-			return fs.SkipDir
+			lookup.target, lookup.err = lookupMove(ctx, provider, name)
+			if err := lookup.err; err != nil && !errors.Is(err, ErrRepoNotFound) &&
+				!errors.Is(err, errRepoVisibilityUnknown) && !errors.Is(err, errInvalidRepoPath) {
+				cancel(err)
+			}
+		})
+		return fs.SkipDir
+	})
+	if err != nil {
+		cancel(err)
+	}
+	workers.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return tidyPlan{}, fmt.Errorf("couldn't inspect %q: %w", root, err)
+	}
+
+	for _, lookup := range lookups {
+		name, target := lookup.name, lookup.target
+		if errors.Is(lookup.err, errRepoVisibilityUnknown) {
+			logger.Info(fmt.Sprintf("Keeping %q: %v", name, errRepoVisibilityUnknown))
 		}
-		if err != nil {
-			return err
+		if errors.Is(lookup.err, ErrRepoNotFound) {
+			// Check before collapsing a missing checkout into its parent.
+			if err := checkLinkedWorktrees(filepath.Join(getWorkspaceDir(), name)); err != nil {
+				return tidyPlan{}, err
+			}
+			continue
 		}
 		keep.protect(name)
-		if name != target && !ignored.dirs.MatchesPath(target) {
-			if err := checkLinkedWorktrees(dir); err != nil {
-				return err
+		if lookup.err == nil && name != target && !ignored.dirs.MatchesPath(target) {
+			if err := checkLinkedWorktrees(filepath.Join(getWorkspaceDir(), name)); err != nil {
+				return tidyPlan{}, err
 			}
 			keep.protect(target)
 			plan.renames = append(plan.renames, workspaceMove{name, target})
 		}
-		return fs.SkipDir
-	})
-	if err != nil {
-		return tidyPlan{}, fmt.Errorf("couldn't inspect %q: %w", root, err)
 	}
 
 	// WalkDir visits parents first. Move an obsolete subtree only once.
