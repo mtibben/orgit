@@ -67,7 +67,7 @@ github.com/example/tools  detached@a1b2c3d4e5f6  1 staged
 github.com/example/web    feature/ui             3 modified, 1 untracked
 ```
 
-`↑2 ↓4` means the branch is two commits ahead of its upstream and four commits behind. The counts use local tracking information, so they reflect the last fetch. The command checks up to eight repositories at once without fetching.
+`↑2 ↓4` means the branch is two commits ahead of its upstream and four commits behind. The counts use local tracking information, so they reflect the last fetch. The command checks up to 16 repositories at once without fetching.
 
 Combine `--status` with `--dirty` to show only repositories with staged, modified, untracked or conflicted files. A file with staged and unstaged edits counts in both categories. Commits ahead or behind alone don't make a repository dirty.
 

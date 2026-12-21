@@ -19,6 +19,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const listWorkerLimit = 16
+
 var ignoreDirs = []string{archiveDir, trashDir}
 
 func init() {
@@ -71,7 +73,7 @@ func (opts listOptions) list(ctx context.Context, baseDir string, out io.Writer)
 	}
 	if opts.status || opts.dirty {
 		// Fill rows in place so slow repositories never change the output order.
-		workers := iter.Iterator[listEntry]{MaxGoroutines: 8}
+		workers := iter.Iterator[listEntry]{MaxGoroutines: listWorkerLimit}
 		workers.ForEach(entries, func(entry *listEntry) {
 			if ctx.Err() == nil {
 				entry.status, entry.err = readRepoStatus(ctx, filepath.Join(baseDir, entry.dir), opts.status)

@@ -261,7 +261,7 @@ func TestListStatusAcrossWorkerBatches(t *testing.T) {
 	w := gitWorkspace(t)
 	var want strings.Builder
 	want.WriteString("REPOSITORY BRANCH STATUS")
-	for i := range 12 {
+	for i := range listWorkerLimit + 4 {
 		name := fmt.Sprintf("project-%02d", i)
 		git(t, w, "init", "-b", "main", filepath.Join(w, name))
 		fmt.Fprintf(&want, "\n%s main clean", name)
