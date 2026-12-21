@@ -32,15 +32,6 @@ func authHome(t *testing.T) string {
 	return home
 }
 
-// Run the test binary as a real credential helper so lookup, argument passing
-// and process cancellation work the same way on Windows and Unix.
-func TestMain(m *testing.M) {
-	if mode := os.Getenv("ORGIT_TEST_AUTH_HELPER"); mode != "" {
-		os.Exit(runAuthHelper(mode))
-	}
-	os.Exit(m.Run())
-}
-
 func runAuthHelper(mode string) int {
 	switch mode {
 	case "github":

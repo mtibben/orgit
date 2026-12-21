@@ -344,11 +344,11 @@ func (p *syncReposWorkerPool) doWork(ctx context.Context, r syncTarget, localDir
 	}
 
 	c := getCmdContext{
-		shellCommand: func(command string) *exec.Cmd { return syncShellCommand(ctx, command) },
-		stdout:       p.progressWriter.writerFor(localDir),
-		stderr:       p.progressWriter.writerFor(localDir),
-		cmdEchoFunc:  p.progressWriter.eventExecCmd,
-		workingDir:   localDir,
+		gitCommand:  func(dir string, args ...string) *exec.Cmd { return syncGitCommand(ctx, dir, args...) },
+		stdout:      p.progressWriter.writerFor(localDir),
+		stderr:      p.progressWriter.writerFor(localDir),
+		cmdEchoFunc: p.progressWriter.eventExecCmd,
+		workingDir:  localDir,
 	}
 	existing, err := dirExists(localDir)
 	if err != nil {

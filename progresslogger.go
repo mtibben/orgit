@@ -76,10 +76,10 @@ func prefix(localDir string) string {
 	return color.HiBlackString("%s ", relDir)
 }
 
-func (p *progressLogger) eventExecCmd(cmd, dir string) {
+func (p *progressLogger) eventExecCmd(args []string, dir string) {
 	if p.logExecCmd {
 		w := p.writerFor(dir)
-		fmt.Fprintln(w, color.CyanString("+ %s", cmd)) //nolint:errcheck // Debug output cannot determine the outcome of a Git operation.
+		fmt.Fprintln(w, color.CyanString("+ %s", gitCommandLine(args))) //nolint:errcheck // Debug output cannot determine the outcome of a Git operation.
 	}
 }
 

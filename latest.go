@@ -55,15 +55,6 @@ func latestRelease(refs string, detachedTags map[string]bool) (releaseTag, error
 	return best, nil
 }
 
-// Keep Git and SSH diagnostics out of the machine-readable ref records.
-func (c *getCmdContext) refOutput(command string) (string, error) {
-	cmd := c.shellCommand(command)
-	cmd.Dir = c.workingDir
-	cmd.Stderr = c.stderr
-	out, err := cmd.Output()
-	return strings.TrimSpace(string(out)), err
-}
-
 // Only leave a detached checkout when its commit remains reachable via
 // a local release tag that the remote also advertises.
 func (c *getCmdContext) detachedTags() (map[string]bool, error) {
@@ -74,7 +65,7 @@ func (c *getCmdContext) detachedTags() (map[string]bool, error) {
 	if !detached {
 		return nil, nil
 	}
-	out, err := c.refOutput("git for-each-ref --points-at=HEAD --format='%(objectname)%09%(refname)' refs/tags")
+	out, err := c.refOutput("for-each-ref", "--points-at=HEAD", "--format=%(objectname)%09%(refname)", "refs/tags")
 	if err != nil {
 		return nil, fmt.Errorf("checking tags at HEAD: %w", err)
 	}
@@ -100,7 +91,7 @@ func (c *getCmdContext) getLatest(repo *url.URL, existing bool) error {
 	} else {
 		lookup.workingDir = "" // the clone does not exist yet
 	}
-	refs, err := lookup.refOutput("git ls-remote --tags --refs -- " + shellArg(repo.String()))
+	refs, err := lookup.refOutput("ls-remote", "--tags", "--refs", "--", repo.String())
 	if err != nil {
 		return fmt.Errorf("listing remote tags: %w", err)
 	}
@@ -125,7 +116,7 @@ func (c *getCmdContext) getLatest(repo *url.URL, existing bool) error {
 	ref := "refs/tags/" + tag.name
 	if !atHead[tag.object+"\t"+ref] {
 		// Never force a local tag to move or fetch dependencies from old URLs.
-		if err := c.echoEvalf("git fetch --no-tags --no-recurse-submodules origin %s", shellArg(ref+":"+ref)); err != nil {
+		if err := c.runGit("fetch", "--no-tags", "--no-recurse-submodules", "origin", ref+":"+ref); err != nil {
 			return err
 		}
 		if err := c.checkoutRelease(tag, true); err != nil {
@@ -155,14 +146,14 @@ func (c *getCmdContext) cloneRelease(repo *url.URL, tag releaseTag) (err error) 
 
 	clone := *c
 	clone.workingDir = filepath.Join(tmp, filepath.Base(c.workingDir))
-	if err := clone.cloneRepo(repo.String(), "--no-checkout --no-recurse-submodules"); err != nil {
+	if err := clone.cloneRepo(repo.String(), "--no-checkout", "--no-recurse-submodules"); err != nil {
 		return err
 	}
 	if err := clone.checkoutRelease(tag, false); err != nil {
 		return err
 	}
 	// A fresh clone has no cached submodule URLs.
-	if err := clone.echoEval("git submodule update --init --recursive"); err != nil {
+	if err := clone.runGit("submodule", "update", "--init", "--recursive"); err != nil {
 		return err
 	}
 	return os.Rename(clone.workingDir, c.workingDir)
@@ -172,7 +163,7 @@ func (c *getCmdContext) checkoutRelease(tag releaseTag, stashChanges bool) error
 	// Check the advertised object and peel it to a commit before stashing.
 	// A branch with the same name must never win over the selected tag.
 	ref := "refs/tags/" + tag.name
-	resolved, err := c.refOutput("git rev-parse " + shellArg(ref) + " " + shellArg(ref+"^{commit}"))
+	resolved, err := c.refOutput("rev-parse", ref, ref+"^{commit}")
 	if err != nil {
 		return fmt.Errorf("resolving tag %q to a commit: %w", tag.name, err)
 	}
@@ -188,7 +179,7 @@ func (c *getCmdContext) checkoutRelease(tag releaseTag, stashChanges bool) error
 			return err
 		}
 	}
-	return c.echoEvalf("git checkout --detach --no-recurse-submodules %s --", shellArg(commit))
+	return c.runGit("checkout", "--detach", "--no-recurse-submodules", commit, "--")
 }
 
 func (c *getCmdContext) updateReleaseSubmodules() error {
@@ -198,10 +189,13 @@ func (c *getCmdContext) updateReleaseSubmodules() error {
 	}
 	// Recursive sync alone reads stale .gitmodules in nested checkouts.
 	// foreach runs the command in each parent before descending into it.
-	const updateLevel = "git submodule sync && git -c fetch.recurseSubmodules=false submodule update --init"
-	if err := c.echoEval(updateLevel); err != nil {
+	if err := c.runGit("submodule", "sync"); err != nil {
 		return err
 	}
-	const updateNested = "if test -f .gitmodules; then " + updateLevel + "; fi"
-	return c.echoEvalf("git submodule foreach --quiet --recursive %s", shellArg(updateNested))
+	if err := c.runGit("-c", "fetch.recurseSubmodules=false", "submodule", "update", "--init"); err != nil {
+		return err
+	}
+	// Git interprets foreach's final argument as a shell script. Keep it fixed.
+	const updateNested = "if test -f .gitmodules; then git submodule sync && git -c fetch.recurseSubmodules=false submodule update --init; fi"
+	return c.runGit("submodule", "foreach", "--quiet", "--recursive", updateNested)
 }

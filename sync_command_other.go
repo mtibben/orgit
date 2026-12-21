@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-func syncShellCommand(ctx context.Context, command string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "sh", "-c", "exec "+command)
+func syncGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := nonInteractiveGitCommand(ctx, dir, args...)
 	cmd.WaitDelay = 2 * time.Second
 	return cmd
 }
