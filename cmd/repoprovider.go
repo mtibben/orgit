@@ -47,7 +47,23 @@ type RepoProvider interface {
 
 func RepoProviderFor(s string) (RepoProvider, error) {
 	for _, provider := range KnownGitProviders {
-		if provider.IsMatch(s) {
+		if !provider.IsMatch(s) {
+			continue
+		}
+		// Share connections and rate limits between discovery and tidy, but
+		// keep credentials local to this sync instead of caching them globally.
+		switch p := provider.(type) {
+		case GithubRepoProvider:
+			p.client = p.getClient()
+			return p, nil
+		case GitlabRepoProvider:
+			client, err := p.getClient()
+			if err != nil {
+				return nil, err
+			}
+			p.client = client
+			return p, nil
+		default:
 			return provider, nil
 		}
 	}
@@ -83,14 +99,14 @@ func NewGithubRepoProvider() GithubRepoProvider {
 	}
 }
 
-func (gh GithubRepoProvider) getClient(ctx context.Context) *github.Client {
+func (gh GithubRepoProvider) getClient() *github.Client {
 	if gh.client != nil {
 		return gh.client
 	}
 	githubToken := getNetrcPasswordForMachine("api.github.com")
 
 	if githubToken != "" {
-		return github.NewTokenClient(ctx, githubToken)
+		return github.NewClient(nil).WithAuthToken(githubToken)
 	}
 
 	return github.NewClient(nil)
@@ -104,7 +120,7 @@ func (gh GithubRepoProvider) GetRepo(ctx context.Context, repoPath string) (Remo
 		return RemoteRepo{}, fmt.Errorf("%w for GitHub: %q", errInvalidRepoPath, repoPath)
 	}
 
-	r, resp, err := gh.getClient(ctx).Repositories.Get(ctx, owner, repo)
+	r, resp, err := gh.getClient().Repositories.Get(ctx, owner, repo)
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			// Git may have access over SSH even when the API request was anonymous.
@@ -129,7 +145,7 @@ func githubRemoteRepo(repo *github.Repository) RemoteRepo {
 }
 
 func (gh GithubRepoProvider) ListRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
-	client := gh.getClient(ctx)
+	client := gh.getClient()
 	_, resp, err := client.Organizations.Get(ctx, org)
 	if err == nil {
 		return gh.ListReposByOrg(ctx, org, includeArchived, remoteRepoChan)
@@ -142,7 +158,7 @@ func (gh GithubRepoProvider) ListRepos(ctx context.Context, org string, includeA
 }
 
 func (gh GithubRepoProvider) ListReposByUser(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
-	client := gh.getClient(ctx)
+	client := gh.getClient()
 	opt := &github.RepositoryListByUserOptions{
 		ListOptions: github.ListOptions{
 			PerPage: apiPageSize,
@@ -178,7 +194,7 @@ func (gh GithubRepoProvider) ListReposByUser(ctx context.Context, org string, in
 }
 
 func (gh GithubRepoProvider) ListReposByOrg(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
-	client := gh.getClient(ctx)
+	client := gh.getClient()
 	opt := &github.RepositoryListByOrgOptions{
 		ListOptions: github.ListOptions{
 			PerPage: apiPageSize,
@@ -255,7 +271,7 @@ func (gl GitlabRepoProvider) getClient() (*gitlab.Client, error) {
 		options = append(options, gitlab.WithCustomLogger(log.New(os.Stderr, "", log.LstdFlags)))
 	}
 
-	client, err := gitlab.NewClient(gitlabToken, options...)
+	client, err := newGitlabClient(gitlabToken, options...)
 	if err != nil {
 		return nil, fmt.Errorf("error creating gitlab client: %w", err)
 	}
@@ -289,9 +305,10 @@ func (gl GitlabRepoProvider) ListReposByOrg(ctx context.Context, client *gitlab.
 		opt.Archived = gitlab.Ptr(false)
 	}
 
-	return listGitlabProjects(ctx, remoteRepoChan, func(page int) ([]*gitlab.Project, *gitlab.Response, error) {
-		opt.Page = page
-		projects, resp, err := client.Groups.ListGroupProjects(org, &opt, gitlab.WithContext(ctx))
+	return listGitlabProjects(ctx, remoteRepoChan, func(ctx context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
+		options := opt
+		options.Page = page
+		projects, resp, err := client.Groups.ListGroupProjects(org, &options, gitlab.WithContext(ctx))
 		// A missing later page means we have an incomplete group listing.
 		if page == 1 && errors.Is(err, gitlab.ErrNotFound) {
 			return nil, nil, errGitlabGroupNotFound
@@ -315,37 +332,11 @@ func (gl GitlabRepoProvider) ListReposByUser(ctx context.Context, client *gitlab
 		opt.Archived = gitlab.Ptr(false)
 	}
 
-	return listGitlabProjects(ctx, remoteRepoChan, func(page int) ([]*gitlab.Project, *gitlab.Response, error) {
-		opt.Page = page
-		return client.Projects.ListUserProjects(user, &opt, gitlab.WithContext(ctx))
+	return listGitlabProjects(ctx, remoteRepoChan, func(ctx context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
+		options := opt
+		options.Page = page
+		return client.Projects.ListUserProjects(user, &options, gitlab.WithContext(ctx))
 	})
-}
-
-func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch func(int) ([]*gitlab.Project, *gitlab.Response, error)) error {
-	for page := 1; page != 0; {
-		projects, resp, err := fetch(page)
-		if err != nil {
-			return err
-		}
-		for _, project := range projects {
-			if project.RepositoryAccessLevel == "disabled" {
-				continue
-			}
-			repo := RemoteRepo{
-				RepoName:      MustParseRepoName(project.WebURL),
-				CloneUrl:      project.HTTPURLToRepo,
-				IsArchived:    project.Archived,
-				DefaultBranch: project.DefaultBranch,
-			}
-			select {
-			case repos <- repo:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		page = resp.NextPage
-	}
-	return nil
 }
 
 func (gl GitlabRepoProvider) GetRepo(ctx context.Context, repoName string) (RemoteRepo, error) {

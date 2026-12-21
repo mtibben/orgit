@@ -1,0 +1,260 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	gitlab "github.com/xanzy/go-gitlab"
+)
+
+func TestProviderClientLifetime(t *testing.T) {
+	resolve := func(name string) RepoProvider {
+		t.Helper()
+		p, err := RepoProviderFor(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	useProvider(t, NewGithubRepoProvider())
+	gh := resolve("github.com/team").(GithubRepoProvider)
+	nextGH := resolve("github.com/team").(GithubRepoProvider)
+	if gh.client == nil || gh.getClient() != gh.client || gh.client == nextGH.client {
+		t.Fatal("expected one GitHub client per sync")
+	}
+
+	useProvider(t, NewGitlabRepoProvider("git.example.org"))
+	gl := resolve("git.example.org/team").(GitlabRepoProvider)
+	client, err := gl.getClient()
+	nextGL := resolve("git.example.org/team").(GitlabRepoProvider)
+	if err != nil || gl.client == nil || client != gl.client || client == nextGL.client {
+		t.Fatalf("expected one GitLab client per sync, got error %v", err)
+	}
+}
+
+// Hold the first batch until all slots are occupied, then enforce the
+// concurrency limit on every call without relying on elapsed time.
+type requestGate struct {
+	limit           int32
+	active, started atomic.Int32
+	ready           chan struct{}
+}
+
+func (g *requestGate) enter(ctx context.Context) error {
+	if n := g.active.Add(1); n > g.limit {
+		return fmt.Errorf("too many concurrent requests: %d", n)
+	}
+	if g.started.Add(1) == g.limit {
+		close(g.ready)
+	}
+	select {
+	case <-g.ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestGitlabConcurrentPagination(t *testing.T) {
+	gl := NewGitlabRepoProvider("git.example.org")
+	for name, list := range map[string]func(context.Context, *gitlab.Client, string, bool, chan RemoteRepo) error{
+		"group": gl.ListReposByOrg, "user": gl.ListReposByUser,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			const pages = 6
+			gate := requestGate{limit: 3, ready: make(chan struct{})}
+			later := make(chan struct{}, 2)
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				page, err := strconv.Atoi(r.URL.Query().Get("page"))
+				if err != nil || page < 1 || page > pages {
+					return nil, fmt.Errorf("unexpected page %d", page)
+				}
+				defer gate.active.Add(-1)
+				if err := gate.enter(r.Context()); err != nil {
+					return nil, err
+				}
+				// Complete both later requests before releasing page 1.
+				switch page {
+				case 1:
+					for range 2 {
+						select {
+						case <-later:
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
+					}
+				case 2, 3:
+					defer func() { later <- struct{}{} }()
+				}
+				resp := apiResponse(http.StatusOK, fmt.Sprintf(`[{"web_url":"https://git.example.org/team/p%d"}]`, page))
+				resp.Header.Set("X-Total-Pages", strconv.Itoa(pages))
+				resp.Header.Set("RateLimit-Limit", "6000")
+				if page < pages {
+					resp.Header.Set("X-Next-Page", strconv.Itoa(page+1))
+				}
+				return resp, nil
+			})
+			client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			repos := make(chan RemoteRepo, pages)
+			if err := list(ctx, client, "team", true, repos); err != nil {
+				t.Fatal(err)
+			}
+			close(repos)
+			var got []string
+			for repo := range repos {
+				got = append(got, repo.RepoName.Path)
+			}
+			if strings.Join(got, ",") != "team/p1,team/p2,team/p3,team/p4,team/p5,team/p6" {
+				t.Fatalf("unexpected repository order %v", got)
+			}
+		})
+	}
+}
+
+func TestGitlabPageFailureCancelsEarlierRequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started, stopped := make(chan struct{}), make(chan struct{})
+	failure := errors.New("failed to list projects")
+	err := listGitlabProjects(ctx, make(chan RemoteRepo), func(ctx context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
+		switch page {
+		case 1:
+			return nil, &gitlab.Response{NextPage: 2, TotalPages: 3}, nil
+		case 2:
+			close(started)
+			<-ctx.Done()
+			close(stopped)
+			return nil, nil, ctx.Err()
+		default:
+			select {
+			case <-started:
+				return nil, nil, failure
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("lost page failure: %v", err)
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("listing returned before the pending request stopped")
+	}
+}
+
+func TestGitlabIncompletePagination(t *testing.T) {
+	for _, next := range []int{0, 1, 3} {
+		err := listGitlabProjects(context.Background(), make(chan RemoteRepo), func(_ context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
+			if page != 1 {
+				return nil, &gitlab.Response{}, nil
+			}
+			return nil, &gitlab.Response{NextPage: next, TotalPages: 3}, nil
+		})
+		if err == nil {
+			t.Errorf("accepted incomplete listing with next page %d", next)
+		}
+	}
+}
+
+type lookupProvider struct {
+	workspaceProvider
+	lookup func(context.Context, string) (RemoteRepo, error)
+}
+
+func (p *lookupProvider) GetRepo(ctx context.Context, path string) (RemoteRepo, error) {
+	return p.lookup(ctx, path)
+}
+
+func TestTidyConcurrentLookups(t *testing.T) {
+	t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+	var want []workspaceMove
+	for i := 0; i < 20; i++ {
+		old, newName := remoteRepo(fmt.Sprintf("old-%02d", i)), remoteRepo(fmt.Sprintf("new-%02d", i))
+		if err := os.MkdirAll(filepath.Join(old.RepoName.LocalPathAbsolute(), ".git"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, workspaceMove{old.RepoName.String(), newName.RepoName.String()})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gate := requestGate{limit: 8, ready: make(chan struct{})}
+	p := &lookupProvider{lookup: func(ctx context.Context, name string) (RemoteRepo, error) {
+		defer gate.active.Add(-1)
+		if err := gate.enter(ctx); err != nil {
+			return RemoteRepo{}, err
+		}
+		return remoteRepo("new-" + strings.TrimPrefix(name, "team/old-")), nil
+	}}
+	plan, err := planTidy(ctx, MustParseRepoName("git.example.org/team"), []RemoteRepo{remoteRepo("current")}, p, getIgnorePatterns(), NewProgressLogger("quiet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(plan.renames, want) || len(plan.trash) != 0 {
+		t.Fatalf("unexpected move plan: %+v", plan)
+	}
+}
+
+func TestTidyLookupFailureCancelsPendingWork(t *testing.T) {
+	w := t.TempDir()
+	t.Setenv("ORGIT_WORKSPACE", w)
+	for _, name := range []string{"old", "pending", "unavailable"} {
+		writeFile(t, filepath.Join(remoteRepo(name).RepoName.LocalPathAbsolute(), ".git", "HEAD"), "local")
+	}
+	loose := filepath.Join(w, "git.example.org/team/notes")
+	writeFile(t, loose, "keep")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started, stopped := make(chan struct{}), make(chan struct{})
+	failure := errors.New("lookup failed")
+	p := &lookupProvider{lookup: func(ctx context.Context, name string) (RemoteRepo, error) {
+		switch name {
+		case "team/old":
+			return remoteRepo("new"), nil
+		case "team/pending":
+			close(started)
+			<-ctx.Done()
+			close(stopped)
+			return RemoteRepo{}, ctx.Err()
+		default:
+			select {
+			case <-started:
+				return RemoteRepo{}, failure
+			case <-ctx.Done():
+				return RemoteRepo{}, ctx.Err()
+			}
+		}
+	}}
+	p.prefix = "git.example.org/"
+	p.repos = []RemoteRepo{remoteRepo("new")}
+	useProvider(t, p)
+	if err := doSync(ctx, "git.example.org/team", false, false, false, true, NewProgressLogger("quiet")); !errors.Is(err, failure) {
+		t.Fatalf("lost lookup failure: %v", err)
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("sync returned with a lookup still running")
+	}
+	checkFile(t, loose, "keep")
+	checkFile(t, filepath.Join(remoteRepo("old").RepoName.LocalPathAbsolute(), ".git", "HEAD"), "local")
+	checkAbsent(t, remoteRepo("new").RepoName.LocalPathAbsolute())
+	checkAbsent(t, filepath.Join(w, trashDir))
+}

@@ -778,6 +778,76 @@ func TestTidyRejectsSymlinkedPaths(t *testing.T) {
 	}
 }
 
+func TestTidyRejectsRenameIntoCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, parent string
+		worktree             bool
+	}{
+		{"parent moves later", "a", "z", false},
+		{"parent moves first", "z", "a", false},
+		{"linked worktree", "a", "z", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := t.TempDir()
+			t.Setenv("ORGIT_WORKSPACE", w)
+			source, parent := remoteRepo(tc.source), remoteRepo(tc.parent)
+			current := remoteRepo("new")
+			// --no-archive excludes this destination from discovery. Only
+			// the lookup of the old name reveals the nested destination.
+			target := remoteRepo(tc.parent + "/subgroup/project")
+			target.IsArchived = true
+			provider := useWorkspaceProvider(t, current, target)
+			provider.renamed = map[string]RemoteRepo{
+				source.RepoName.Path: target,
+				parent.RepoName.Path: current,
+			}
+			src, dst := source.RepoName.LocalPathAbsolute(), parent.RepoName.LocalPathAbsolute()
+			writeFile(t, filepath.Join(src, ".git", "HEAD"), "source")
+			marker := filepath.Join(dst, ".git", "HEAD")
+			if tc.worktree {
+				marker = filepath.Join(dst, ".git")
+			}
+			writeFile(t, marker, "parent")
+			err := doSync(context.Background(), "git.example.org/team", false, false, false, true, NewProgressLogger("quiet"))
+			if err == nil || !strings.Contains(err.Error(), "existing repository") {
+				t.Fatalf("expected a checkout conflict, got %v", err)
+			}
+			checkFile(t, filepath.Join(src, ".git", "HEAD"), "source")
+			checkFile(t, marker, "parent")
+			checkAbsent(t, filepath.Join(dst, "subgroup"))
+			checkAbsent(t, current.RepoName.LocalPathAbsolute())
+			checkAbsent(t, filepath.Join(w, trashDir))
+		})
+	}
+}
+
+func TestTidyChecksDestinationAncestorsBeforeMoving(t *testing.T) {
+	w := t.TempDir()
+	t.Setenv("ORGIT_WORKSPACE", w)
+	ctx := context.Background()
+	move := workspaceMove{from: "example.org/team/source", to: "example.org/team/group/project"}
+	parent := workspaceMove{from: "example.org/team/other", to: "example.org/team/group"}
+	plan := tidyPlan{renames: []workspaceMove{move, parent}}
+	if err := plan.validate(ctx); err == nil || !strings.Contains(err.Error(), "planned checkout") {
+		t.Fatalf("expected overlapping renames to fail, got %v", err)
+	}
+
+	// An ordinary subgroup is fine until it becomes a checkout.
+	plan.renames = []workspaceMove{move}
+	src := filepath.Join(w, move.from, ".git", "HEAD")
+	writeFile(t, src, "source")
+	writeFile(t, filepath.Join(w, parent.to, "notes"), "keep")
+	if err := plan.validate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(w, parent.to, ".git", "HEAD"), "parent")
+	if err := applyMoves(ctx, plan.renames, NewProgressLogger("quiet")); err == nil {
+		t.Fatal("accepted a checkout created after validation")
+	}
+	checkFile(t, src, "source")
+	checkAbsent(t, filepath.Join(w, move.to))
+}
+
 func TestTidyRejectsAmbiguousRename(t *testing.T) {
 	w := gitWorkspace(t)
 	current := remoteRepo("new")
