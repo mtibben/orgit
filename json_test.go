@@ -337,7 +337,7 @@ func TestJSONSyncMultipleWorkerBatches(t *testing.T) {
 
 func TestJSONSyncUnfinished(t *testing.T) {
 	report := newJSONReport()
-	report.finishSync(syncStats{total: 1}, context.Canceled)
+	report.finishSync(t.TempDir(), syncStats{total: 1}, context.Canceled)
 	if report.Status != "cancelled" || report.Summary.Unfinished != 1 || report.Summary.Failed != 0 ||
 		len(report.Errors) != 1 || report.Errors[0].Code != "cancelled" {
 		t.Fatal(report)

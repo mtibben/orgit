@@ -75,10 +75,10 @@ func BenchmarkTidyLookups(b *testing.B) {
 	}
 	repos := []syncTarget{testSyncTarget("current")}
 	provider := &delayedProvider{}
-	ignore, logger := getIgnorePatterns(), newProgressLogger("quiet")
+	ws, logger := testSyncWorkspace(b), newProgressLogger("quiet")
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		plan, err := planTidy(context.Background(), group, repos, provider, ignore, logger)
+		plan, err := planTidy(context.Background(), group, repos, provider, ws, logger)
 		if err != nil || len(plan.trash) != 32 {
 			b.Fatalf("got %d moves, err %v", len(plan.trash), err)
 		}

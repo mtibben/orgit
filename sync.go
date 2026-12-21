@@ -57,7 +57,7 @@ func newSyncCommand() *cobra.Command {
 				return doSync(ctx, orgUrlArg, !noCloneFlag, !noUpdateFlag, !noArchiveFlag, tidyFlag, logger)
 			})
 			if jsonOutput {
-				logger.report.finishSync(logger.stats, err)
+				logger.report.finishSync(logger.workspace, logger.stats, err)
 				writeErr := logger.report.write(cmd.OutOrStdout())
 				if errors.Is(err, context.Canceled) {
 					return context.Canceled
@@ -77,7 +77,10 @@ func newSyncCommand() *cobra.Command {
 			if len(args) != 0 {
 				return nil, cobra.ShellCompDirectiveNoFileComp
 			}
-			workspace := getWorkspaceDir()
+			workspace, err := getWorkspaceDir()
+			if err != nil {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
 			return []string{workspace}, cobra.ShellCompDirectiveFilterDirs
 		},
 	}
@@ -120,8 +123,31 @@ func runUntilInterrupted(ctx context.Context, logger *progressLogger, run func(c
 	}
 }
 
+func prepareSyncWorkspace(logger *progressLogger) (syncWorkspace, error) {
+	root, err := getWorkspaceDir()
+	if err != nil {
+		if logger.report != nil {
+			logger.report.fail("workspace_unavailable", "", workspaceHint)
+		}
+		return syncWorkspace{}, err
+	}
+	ignore, err := getIgnorePatterns(root)
+	if err != nil {
+		if logger.report != nil {
+			logger.report.fail("ignore_read_failed", "", "Could not read .orgitignore")
+		}
+		return syncWorkspace{}, err
+	}
+	logger.workspace = root
+	return syncWorkspace{root: root, ignore: ignore}, nil
+}
+
 func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy bool, logger *progressLogger) error {
 	repoPath, err := parseNamespace(orgUrlStr)
+	if err != nil {
+		return err
+	}
+	ws, err := prepareSyncWorkspace(logger)
 	if err != nil {
 		return err
 	}
@@ -132,8 +158,8 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 
 	listing := fmt.Sprintf("Listing repositories from %s", repoPath)
 	logger.setActivity(listing)
-	logger.info(fmt.Sprintf("%s (syncing to %s)", listing, repoPath.localPathAbsolute()))
-	workers := newSyncReposWorkerPool(ctx, clone, update, archive, logger)
+	logger.info(fmt.Sprintf("%s (syncing to %s)", listing, filepath.Join(ws.root, repoPath.String())))
+	workers := newSyncReposWorkerPool(ctx, ws, clone, update, archive, logger)
 	pending, listErr := workers.discover(ctx, provider, repoPath, tidy)
 
 	var plan tidyPlan
@@ -144,9 +170,9 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 		listErr = fmt.Errorf("couldn't list repos for '%s': %w", orgUrlStr, listErr)
 	} else if tidy && ctx.Err() == nil {
 		logger.setActivity("Checking the workspace for moved repositories")
-		plan, err = planTidy(ctx, repoPath, pending, provider, workers.ignore, logger)
+		plan, err = planTidy(ctx, repoPath, pending, provider, ws, logger)
 		if err == nil {
-			err = applyMoves(ctx, plan.renames, logger)
+			err = applyMoves(ctx, ws.root, plan.renames, logger)
 		}
 		if err != nil && logger.report != nil && ctx.Err() == nil {
 			logger.report.fail("tidy_failed", "", "Could not prepare workspace or move repositories")
@@ -160,7 +186,7 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 	err = errors.Join(listErr, err, workers.wait())
 	if err == nil && ctx.Err() == nil && len(plan.trash) > 0 {
 		logger.setActivity("Tidying the workspace")
-		err = applyMoves(ctx, plan.trash, logger)
+		err = applyMoves(ctx, ws.root, plan.trash, logger)
 		if err != nil && logger.report != nil && ctx.Err() == nil {
 			logger.report.fail("tidy_failed", "", "Could not move obsolete paths to trash")
 		}
@@ -186,20 +212,20 @@ type syncReposWorkerPool struct {
 	updateRepos    bool
 	archiveRepos   bool
 	archiveErr     error // Only the submitting goroutine checks archive sources.
-	ignore         ignorePatterns
+	workspace      syncWorkspace
 }
 
 const syncWorkerPoolSize = 100
 const remoteReposChannelSize = syncWorkerPoolSize * 20 // buffer 20 repos per worker
 
-func newSyncReposWorkerPool(ctx context.Context, clone, update, archive bool, progressWriter *progressLogger) *syncReposWorkerPool {
+func newSyncReposWorkerPool(ctx context.Context, ws syncWorkspace, clone, update, archive bool, progressWriter *progressLogger) *syncReposWorkerPool {
 	return &syncReposWorkerPool{
 		workerPool:     pool.New().WithMaxGoroutines(syncWorkerPoolSize).WithContext(ctx),
 		cloneRepos:     clone,
 		updateRepos:    update,
 		archiveRepos:   archive,
 		progressWriter: progressWriter,
-		ignore:         getIgnorePatterns(),
+		workspace:      ws,
 	}
 }
 
@@ -227,7 +253,7 @@ func (p *syncReposWorkerPool) skipArchive(r syncTarget) bool {
 	if !r.isArchived {
 		return false
 	}
-	dir := getLocalDir(r.gitURL)
+	dir := checkoutDir(p.workspace.root, r.gitURL)
 	exists, err := dirExists(dir)
 	if err != nil {
 		p.progressWriter.addTotalToProgress(1)
@@ -298,7 +324,7 @@ func (p *syncReposWorkerPool) enqueue(r syncTarget) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		localDir := getLocalDir(r.gitURL)
+		localDir := checkoutDir(p.workspace.root, r.gitURL)
 		if err := p.doWork(ctx, r, localDir); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -327,7 +353,7 @@ func (p *syncReposWorkerPool) wait() error {
 
 func (p *syncReposWorkerPool) canIgnore(r syncTarget) bool {
 	name := r.gitURL.Host + "/" + strings.TrimSuffix(strings.Trim(r.gitURL.EscapedPath(), "/"), ".git")
-	return p.ignore.dirs.MatchesPath(name)
+	return p.workspace.ignore.dirs.MatchesPath(name)
 }
 
 func (p *syncReposWorkerPool) doWork(ctx context.Context, r syncTarget, localDir string) error {
@@ -387,11 +413,11 @@ func (p *syncReposWorkerPool) archive(localDir string) error {
 	if err := checkLinkedWorktrees(localDir); err != nil {
 		return err
 	}
-	rel, err := filepath.Rel(getWorkspaceDir(), localDir)
+	rel, err := filepath.Rel(p.workspace.root, localDir)
 	if err != nil {
 		return fmt.Errorf("couldn't get relative path for '%s': %w", localDir, err)
 	}
-	newArchivedDir := filepath.Join(getWorkspaceDir(), archiveDir, rel)
+	newArchivedDir := filepath.Join(p.workspace.root, archiveDir, rel)
 	if exists, err := dirExists(newArchivedDir); err != nil {
 		return err
 	} else if exists {

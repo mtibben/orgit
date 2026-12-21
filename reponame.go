@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -16,10 +15,6 @@ type repoName struct {
 
 func (r repoName) String() string {
 	return path.Join(r.host, r.path)
-}
-
-func (r repoName) localPathAbsolute() string {
-	return filepath.Join(getWorkspaceDir(), r.host, r.path)
 }
 
 func (r repoName) gitURL() string {

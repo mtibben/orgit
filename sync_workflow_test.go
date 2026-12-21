@@ -191,7 +191,7 @@ func TestCancelledWorkerIsUnfinished(t *testing.T) {
 	var out bytes.Buffer
 	logger := newProgressLogger("info")
 	logger.printer = newSyncPrinter(&out)
-	workers := newSyncReposWorkerPool(ctx, true, true, true, logger)
+	workers := newSyncReposWorkerPool(ctx, testSyncWorkspace(t), true, true, true, logger)
 	cancel()
 	workers.submit(testSyncTarget("pending"))
 	if err := workers.wait(); !errors.Is(err, context.Canceled) {
@@ -230,7 +230,7 @@ func TestCancelledSyncExcludesAbsentArchive(t *testing.T) {
 	var out bytes.Buffer
 	logger := newProgressLogger("info")
 	logger.printer = newSyncPrinter(&out)
-	workers := newSyncReposWorkerPool(ctx, true, true, true, logger)
+	workers := newSyncReposWorkerPool(ctx, testSyncWorkspace(t), true, true, true, logger)
 	absent := testSyncTarget("absent")
 	absent.isArchived = true
 	cancel()
@@ -501,7 +501,7 @@ func TestTidyCaseOnlyRenameRequiresSameDirectory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := move.isCaseOnlyRename(dst), dir == src; got != want {
+		if got, want := move.isCaseOnlyRename(w, dst), dir == src; got != want {
 			t.Errorf("isCaseOnlyRename(%s) = %v, want %v", dir, got, want)
 		}
 	}
@@ -856,7 +856,7 @@ func TestTidyChecksDestinationAncestorsBeforeMoving(t *testing.T) {
 	move := workspaceMove{from: "example.org/team/source", to: "example.org/team/group/project"}
 	parent := workspaceMove{from: "example.org/team/other", to: "example.org/team/group"}
 	plan := tidyPlan{renames: []workspaceMove{move, parent}}
-	if err := plan.validate(ctx); err == nil || !strings.Contains(err.Error(), "planned checkout") {
+	if err := plan.validate(ctx, w); err == nil || !strings.Contains(err.Error(), "planned checkout") {
 		t.Fatalf("expected overlapping renames to fail, got %v", err)
 	}
 
@@ -865,11 +865,11 @@ func TestTidyChecksDestinationAncestorsBeforeMoving(t *testing.T) {
 	src := filepath.Join(w, move.from, ".git", "HEAD")
 	writeFile(t, src, "source")
 	writeFile(t, filepath.Join(w, parent.to, "notes"), "keep")
-	if err := plan.validate(ctx); err != nil {
+	if err := plan.validate(ctx, w); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(w, parent.to, ".git", "HEAD"), "parent")
-	if err := applyMoves(ctx, plan.renames, newProgressLogger("quiet")); err == nil {
+	if err := applyMoves(ctx, w, plan.renames, newProgressLogger("quiet")); err == nil {
 		t.Fatal("accepted a checkout created after validation")
 	}
 	checkFile(t, src, "source")
@@ -903,19 +903,19 @@ func TestTidyRechecksPlannedMoves(t *testing.T) {
 	plan := tidyPlan{trash: []workspaceMove{move}}
 	src, dst := filepath.Join(w, move.from), filepath.Join(w, move.to)
 	writeFile(t, src, "original")
-	if err := plan.validate(context.Background()); err != nil {
+	if err := plan.validate(context.Background(), w); err != nil {
 		t.Fatal(err)
 	}
 
 	logger := newProgressLogger("quiet")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := applyMoves(ctx, plan.trash, logger); !errors.Is(err, context.Canceled) {
+	if err := applyMoves(ctx, w, plan.trash, logger); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
 	checkAbsent(t, dst)
 	writeFile(t, dst, "created during sync")
-	if err := applyMoves(context.Background(), plan.trash, logger); err == nil {
+	if err := applyMoves(context.Background(), w, plan.trash, logger); err == nil {
 		t.Fatal("expected a destination conflict")
 	}
 	checkFile(t, src, "original")

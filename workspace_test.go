@@ -1,12 +1,35 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 )
+
+// Fixture paths stay independent of the command's workspace resolution.
+func (r repoName) localPathAbsolute() string {
+	return filepath.Join(os.Getenv("ORGIT_WORKSPACE"), r.host, r.path)
+}
+
+func getLocalDir(repo *url.URL) string {
+	return checkoutDir(os.Getenv("ORGIT_WORKSPACE"), repo)
+}
+
+func testSyncWorkspace(t testing.TB) syncWorkspace {
+	t.Helper()
+	ws, err := prepareSyncWorkspace(newProgressLogger("quiet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ws
+}
 
 // A self-referencing symlink reliably fails Stat, even as root.
 func makeLoop(t *testing.T, name string) {
@@ -69,5 +92,124 @@ func TestSyncStatErrors(t *testing.T) {
 				checkFile(t, filepath.Join(repo.name.localPathAbsolute(), "notes"), "keep")
 			}
 		})
+	}
+}
+
+func checkWorkspaceFailure(t *testing.T, hint, code string, args ...string) {
+	t.Helper()
+	root := newRootCommand(args)
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	err := root.Execute()
+	if exitCode(err) != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), hint) || strings.Count(stderr.String(), "\n") != 1 {
+		t.Errorf("%v: error %v, stdout %q, stderr %q", args, err, stdout.String(), stderr.String())
+	}
+
+	got := runJSON(t, true, append(args, "--json")...)
+	if len(got.Repositories) != 0 || len(got.Moves) != 0 || len(got.Errors) != 1 || got.Errors[0].Code != code ||
+		got.Errors[0].Path != "" || !strings.Contains(got.Errors[0].Message, hint) {
+		t.Fatalf("%v: unexpected failure report: %+v", args, got)
+	}
+	if args[0] == "sync" && (got.Status != "incomplete" || got.Summary == nil || got.Summary["total"] != 0) {
+		t.Fatalf("unexpected sync status: %+v", got)
+	}
+}
+
+func TestCommandsWithoutWorkspace(t *testing.T) {
+	t.Setenv("ORGIT_WORKSPACE", "")
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	useWorkspaceProvider(t)
+	for _, args := range [][]string{{"list"}, {"get", "git.example.org/team/project"}, {"sync", "git.example.org/team"}} {
+		t.Run(args[0], func(t *testing.T) {
+			checkWorkspaceFailure(t, "ORGIT_WORKSPACE", "workspace_unavailable", args...)
+		})
+	}
+	cmd := newSyncCommand()
+	if paths, directive := cmd.ValidArgsFunction(cmd, nil, ""); len(paths) != 0 || directive != cobra.ShellCompDirectiveNoFileComp {
+		t.Fatalf("unexpected workspace completion: %v, %v", paths, directive)
+	}
+}
+
+func TestWorkspaceOverrideWithoutHome(t *testing.T) {
+	w := t.TempDir()
+	t.Setenv("ORGIT_WORKSPACE", w)
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	writeFile(t, filepath.Join(w, "project/.git/HEAD"), "ref: refs/heads/trunk")
+	got := runJSON(t, false, "list", "--json")
+	if len(got.Repositories) != 1 || got.Repositories[0]["path"] != "project" {
+		t.Fatalf("unexpected workspace listing: %+v", got)
+	}
+}
+
+func TestSyncUnreadableIgnoreFile(t *testing.T) {
+	for _, kind := range []string{"directory", "dangling symlink", "symlink loop"} {
+		t.Run(kind, func(t *testing.T) {
+			w := filepath.Join(gitWorkspace(t), "test-secret")
+			t.Setenv("ORGIT_WORKSPACE", w)
+			project := testRemoteRepo("project")
+			localRemote(t, project.cloneURL)
+			useWorkspaceProvider(t, project)
+			notes := filepath.Join(w, "git.example.org/team/notes")
+			writeFile(t, notes, "keep")
+			name := filepath.Join(w, ".orgitignore")
+			switch kind {
+			case "directory":
+				writeFile(t, filepath.Join(name, "rules"), "notes")
+			case "dangling symlink":
+				if err := os.Symlink("missing", name); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "symlink loop":
+				makeLoop(t, name)
+			}
+			for _, args := range [][]string{{"sync", "git.example.org/team"}, {"sync", "--tidy", "git.example.org/team"}} {
+				checkWorkspaceFailure(t, ".orgitignore", "ignore_read_failed", args...)
+				checkFile(t, notes, "keep")
+				checkAbsent(t, project.name.localPathAbsolute())
+				checkAbsent(t, filepath.Join(w, trashDir))
+			}
+		})
+	}
+}
+
+func TestSyncUsesResolvedWorkspace(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("ORGIT_WORKSPACE", root)
+	logger := newProgressLogger("quiet")
+	logger.report = newJSONReport()
+	ws, err := prepareSyncWorkspace(logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workers := newSyncReposWorkerPool(context.Background(), ws, false, false, true, logger)
+	archived := testSyncTarget("old")
+	archived.isArchived = true
+	writeFile(t, filepath.Join(root, archived.name.String(), "notes"), "keep")
+
+	// All workers and the final report must use the same root as the ignore rules.
+	t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+	workers.submit(archived)
+	if err := workers.wait(); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, filepath.Join(root, archiveDir, archived.name.String(), "notes"), "keep")
+	logger.report.finishSync(logger.workspace, logger.stats, nil)
+	if repos := logger.report.Repositories; len(repos) != 1 || repos[0].Path != archived.name.String() {
+		t.Fatalf("unexpected archive report: %+v", repos)
+	}
+}
+
+func TestIgnoreFileSymlink(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "rules"), "team/ignored\n")
+	if err := os.Symlink("rules", filepath.Join(root, ".orgitignore")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	patterns, err := getIgnorePatterns(root)
+	if err != nil || !patterns.dirs.MatchesPath("team/ignored") {
+		t.Fatalf("expected rules from the linked file, got %v", err)
 	}
 }
