@@ -133,8 +133,7 @@ func TestListStatusCancelled(t *testing.T) {
 	}
 }
 
-// Normalize column padding while keeping the row order and line breaks.
-func listOutput(t *testing.T, flags ...string) string {
+func rawListOutput(t *testing.T, flags ...string) string {
 	t.Helper()
 	cmd := newListCommand()
 	var out strings.Builder
@@ -143,7 +142,13 @@ func listOutput(t *testing.T, flags ...string) string {
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	return out.String()
+}
+
+// Normalize column padding while keeping the row order and line breaks.
+func listOutput(t *testing.T, flags ...string) string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(rawListOutput(t, flags...), "\n"), "\n")
 	for i, line := range lines {
 		lines[i] = strings.Join(strings.Fields(line), " ")
 	}

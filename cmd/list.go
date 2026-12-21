@@ -28,7 +28,7 @@ func init() {
 }
 
 type listOptions struct {
-	dirty, fullPath, archived, status bool
+	dirty, fullPath, archived, status, tree bool
 }
 
 func newListCommand() *cobra.Command {
@@ -47,9 +47,10 @@ func newListCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&opts.dirty, "dirty", false, "Show only repositories with uncommitted changes")
-	cmd.Flags().BoolVar(&opts.fullPath, "full-path", false, "Print the absolute path of each repository")
+	cmd.Flags().BoolVar(&opts.fullPath, "full-path", false, "Print absolute paths or show the absolute root with --tree")
 	cmd.Flags().BoolVar(&opts.archived, "archived", false, "List archived repositories")
 	cmd.Flags().BoolVar(&opts.status, "status", false, "Show branch, file changes and commits ahead of or behind the upstream without fetching")
+	cmd.Flags().BoolVar(&opts.tree, "tree", false, "Group repositories by host and directory in a tree")
 	return cmd
 }
 
@@ -71,6 +72,12 @@ func (opts listOptions) list(ctx context.Context, baseDir string, out io.Writer)
 	if err != nil {
 		return err
 	}
+	// WalkDir already visits siblings in name order. Only flat output
+	// needs a second sort by complete path (e.g. team-extra before team/a).
+	if !opts.tree {
+		slices.SortFunc(entries, func(a, b listEntry) int { return strings.Compare(a.dir, b.dir) })
+	}
+	var errs []error
 	if opts.status || opts.dirty {
 		// Fill rows in place so slow repositories never change the output order.
 		workers := iter.Iterator[listEntry]{MaxGoroutines: listWorkerLimit}
@@ -82,42 +89,55 @@ func (opts listOptions) list(ctx context.Context, baseDir string, out io.Writer)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
+		// Filter before grouping so failed or clean repositories cannot
+		// leave empty branches behind.
+		entries = slices.DeleteFunc(entries, func(entry listEntry) bool {
+			if entry.err != nil {
+				dir := entry.dir
+				if opts.fullPath {
+					dir = filepath.Join(baseDir, dir)
+				}
+				errs = append(errs, fmt.Errorf("%s: %w", dir, entry.err))
+				return true
+			}
+			return opts.dirty && !entry.status.dirty()
+		})
 	}
 
 	var table *tabwriter.Writer
 	if opts.status {
 		table = tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(table, "REPOSITORY\tBRANCH\tSTATUS")
+		out = table
 	}
-	var errs []error
-	for _, entry := range entries {
-		dir := entry.dir
-		if opts.fullPath {
-			dir = filepath.Join(baseDir, dir)
-		}
-		if entry.err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", dir, entry.err))
-			continue
-		}
-		if opts.dirty && !entry.status.dirty() {
-			continue
-		}
-		if table == nil {
-			if _, err := fmt.Fprintln(out, dir); err != nil {
+	if opts.tree {
+		errs = append(errs, opts.writeTree(baseDir, entries, out))
+	} else {
+		for _, entry := range entries {
+			dir := entry.dir
+			if opts.fullPath {
+				dir = filepath.Join(baseDir, dir)
+			}
+			if opts.status {
+				fmt.Fprintf(table, "%s\t%s\t%s\n", displayName(dir), entry.status.branch, entry.status.summary())
+			} else if _, err := fmt.Fprintln(out, dir); err != nil {
 				return err
 			}
-			continue
 		}
-		// A tab or newline in a directory name must not create another row.
-		if strings.IndexFunc(dir, unicode.IsControl) >= 0 {
-			dir = strconv.Quote(dir)
-		}
-		fmt.Fprintf(table, "%s\t%s\t%s\n", dir, entry.status.branch, entry.status.summary())
 	}
 	if table != nil {
 		errs = append(errs, table.Flush())
 	}
 	return errors.Join(errs...)
+}
+
+// Keep tabs, line breaks and terminal control characters inside one label.
+func displayName(name string) string {
+	if strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return strconv.Quote(name)
+	}
+	return name
 }
 
 func workspaceRepos(baseDir string) ([]listEntry, error) {
@@ -151,6 +171,5 @@ func workspaceRepos(baseDir string) ([]listEntry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing %q: %w", baseDir, err)
 	}
-	slices.SortFunc(entries, func(a, b listEntry) int { return strings.Compare(a.dir, b.dir) })
 	return entries, nil
 }

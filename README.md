@@ -75,7 +75,35 @@ Combine `--status` with `--dirty` to show only repositories with staged, modifie
 
 With or without `--status`, `--dirty` includes untracked files even when Git's `status.showUntrackedFiles` is set to `no`. Git's ignore rules still apply.
 
-Use `--archived` to inspect archived repositories or `--full-path` to print absolute paths. Without `--status`, `orgit list` still prints one path per line for use in scripts. If a status check fails, orgit prints the other results, reports the error on stderr and exits with a nonzero status.
+Use `--archived` to inspect archived repositories or `--full-path` to print absolute paths. For scripts, omit `--tree` and `--status` to get one path per line. If a status check fails, orgit prints the other results, reports the error on stderr and exits with a nonzero status.
+
+### Browse the workspace as a tree
+
+`orgit list --tree` groups local checkouts by host, organisation and subgroup. It uses the same workspace scan as `orgit list` and runs no Git commands by itself.
+
+```text
+github.com
+├── example
+│   ├── api
+│   └── cli
+└── tools
+    └── utilities
+gitlab.com
+└── example
+    ├── infrastructure
+    │   ├── build
+    │   └── deploy
+    └── website
+```
+
+Add `--status` for branch and change details beside each repository. Use `--dirty` to hide clean repositories and groups with no matches. Both options share the same 16 workers, even when combined.
+
+```shell
+orgit list --tree --status --dirty
+orgit list --tree --archived --full-path
+```
+
+With `--tree --full-path`, the absolute workspace path appears once at the top. With `--archived`, the tree starts in the archive directory.
 
 
 ## Configuration
@@ -135,7 +163,7 @@ If you wish to use SSH transport instead of HTTPS, you can override the URL in y
  - ~reuse moved checkouts before cloning~ done
  - ~report skipped repositories separately in sync statistics~ done
  - ~list --status~ done
- - list --tree
+ - ~list --tree~ done
  - oauth2 authentication
  - `@latest` = the tag with the highest semver version
  - better tests
