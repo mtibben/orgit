@@ -12,6 +12,7 @@ require (
 	github.com/sourcegraph/conc v0.3.0
 	github.com/spf13/cobra v1.8.1
 	github.com/xanzy/go-gitlab v0.106.0
+	github.com/xlab/treeprint v1.2.0
 	golang.org/x/time v0.5.0
 )
 
