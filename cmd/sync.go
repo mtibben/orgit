@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	ignore "github.com/sabhiram/go-gitignore"
 	"github.com/sourcegraph/conc/pool"
 	"github.com/spf13/cobra"
 )
@@ -179,7 +178,7 @@ type syncReposWorkerPool struct {
 	cloneRepos     bool
 	updateRepos    bool
 	archiveRepos   bool
-	ignore         *ignore.GitIgnore
+	ignore         ignorePatterns
 }
 
 const SyncWorkerPoolSize = 100
@@ -230,7 +229,7 @@ func (p *syncReposWorkerPool) Wait() error {
 
 func (p *syncReposWorkerPool) canIgnore(r RemoteRepo) bool {
 	cleanRepoName := MustParseRepoName(r.CloneUrl)
-	if p.ignore.MatchesPath(cleanRepoName.String() + "/") {
+	if p.ignore.dirs.MatchesPath(cleanRepoName.String()) {
 		p.progressWriter.EventIgnoredRepo(cleanRepoName.String())
 		return true
 	}
@@ -296,6 +295,9 @@ func (p *syncReposWorkerPool) doWork(ctx context.Context, r RemoteRepo) error {
 }
 
 func (p *syncReposWorkerPool) archive(localDir string) error {
+	if err := checkLinkedWorktrees(localDir); err != nil {
+		return err
+	}
 	rel, err := filepath.Rel(getWorkspaceDir(), localDir)
 	if err != nil {
 		return fmt.Errorf("couldn't get relative path for '%s': %w", localDir, err)

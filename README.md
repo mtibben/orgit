@@ -30,6 +30,8 @@ Note that `orgit` always uses:
 
 With `orgit sync --tidy`, orgit checks for renamed repositories before cloning so local branches and stashes follow the checkout. It moves missing repositories and loose files to `$ORGIT_WORKSPACE/.trash` after a successful sync. An empty or fully ignored listing skips cleanup. If a move destination already exists, resolve the conflict and rerun sync.
 
+Tidy leaves nested GitHub checkouts outside the usual `github.com/owner/repo` layout in place. Sync refuses to move or archive a main checkout with linked worktrees because moving it would break their Git links. Use `git worktree list` in the main checkout to see which worktrees are registered.
+
 ## Installing
 
 Either

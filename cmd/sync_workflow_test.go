@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/google/go-github/v57/github"
 	"github.com/mtibben/orgit/syncprinter"
 )
 
@@ -50,10 +52,15 @@ func useWorkspaceProvider(t *testing.T, repos ...RemoteRepo) *workspaceProvider 
 		genericRepoProvider: genericRepoProvider{prefix: "git.example.org/"},
 		repos:               repos,
 	}
+	useProvider(t, provider)
+	return provider
+}
+
+func useProvider(t *testing.T, provider RepoProvider) {
+	t.Helper()
 	previous := KnownGitProviders
 	t.Cleanup(func() { KnownGitProviders = previous })
 	KnownGitProviders = []RepoProvider{provider}
-	return provider
 }
 
 func remoteRepo(name string) RemoteRepo {
@@ -144,6 +151,114 @@ func TestSyncTidy(t *testing.T) {
 	checkFile(t, filepath.Join(trash, "removed/notes"), "removed")
 	checkFile(t, filepath.Join(trash, "loose.txt"), "loose file")
 	checkFile(t, filepath.Join(trash, "extra/file"), "extra file")
+}
+
+func TestTidyGitHubLookups(t *testing.T) {
+	w := gitWorkspace(t)
+	localRemote(t, "https://github.com/team/current.git")
+	gh := NewGithubRepoProvider()
+	gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/orgs/team":
+			return apiResponse(http.StatusOK, "{}"), nil
+		case "/orgs/team/repos":
+			return apiResponse(http.StatusOK, `[{"clone_url":"https://github.com/team/current.git"}]`), nil
+		case "/repos/team/removed":
+			return apiResponse(http.StatusNotFound, "{}"), nil
+		case "/repos/team/transferred":
+			return apiResponse(http.StatusOK, `{"clone_url":"https://github.com/other/transferred.git"}`), nil
+		default:
+			t.Errorf("unexpected lookup %s", r.URL.Path)
+			return apiResponse(http.StatusOK, `{"clone_url":"https://github.com/vendor/lib.git"}`), nil
+		}
+	})})
+	useProvider(t, gh)
+	team := filepath.Join(w, "github.com/team")
+	for _, name := range []string{"removed", "transferred", "vendor/lib"} {
+		git(t, w, "init", filepath.Join(team, name))
+		writeFile(t, filepath.Join(team, name, "notes"), name)
+	}
+
+	if err := doSync(context.Background(), "github.com/team", true, false, false, true, NewProgressLogger("quiet")); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, filepath.Join(team, "current/tracked"), "original")
+	checkAbsent(t, filepath.Join(team, "removed"))
+	checkFile(t, filepath.Join(w, ".trash/github.com/team/removed/notes"), "removed")
+	checkAbsent(t, filepath.Join(team, "transferred"))
+	checkFile(t, filepath.Join(w, "github.com/other/transferred/notes"), "transferred")
+	checkFile(t, filepath.Join(team, "vendor/lib/notes"), "vendor/lib")
+	checkAbsent(t, filepath.Join(w, "github.com/vendor"))
+}
+
+func TestSyncProtectsMainCheckoutWithLinkedWorktrees(t *testing.T) {
+	for _, kind := range []string{"rename", "trash", "archive"} {
+		t.Run(kind, func(t *testing.T) {
+			w := gitWorkspace(t)
+			old, current := remoteRepo("former/old"), remoteRepo("current")
+			localRemote(t, current.CloneUrl)
+			provider := useWorkspaceProvider(t, current)
+			switch kind {
+			case "rename":
+				provider.renamed = map[string]RemoteRepo{old.RepoName.Path: current}
+			case "archive":
+				old.IsArchived = true
+				provider.repos = append(provider.repos, old)
+			}
+			src := old.RepoName.LocalPathAbsolute()
+			git(t, w, "init", src)
+			git(t, src, "commit", "--allow-empty", "-m", "initial")
+			linked := filepath.Join(t.TempDir(), "linked")
+			git(t, src, "worktree", "add", "--detach", linked)
+			head := git(t, linked, "rev-parse", "HEAD")
+
+			err := doSync(context.Background(), "git.example.org/team", true, false, true, true, NewProgressLogger("quiet"))
+			if err == nil || !strings.Contains(err.Error(), "linked worktree") {
+				t.Fatalf("expected worktree conflict, got %v", err)
+			}
+			if kind == "rename" {
+				checkAbsent(t, current.RepoName.LocalPathAbsolute())
+			}
+			checkAbsent(t, filepath.Join(w, ".trash"))
+			checkAbsent(t, filepath.Join(w, ".archive"))
+			if got := git(t, linked, "rev-parse", "HEAD"); got != head {
+				t.Errorf("linked HEAD = %q, want %q", got, head)
+			}
+		})
+	}
+}
+
+func TestSyncChildGlobDoesNotIgnoreParentRepos(t *testing.T) {
+	w := gitWorkspace(t)
+	current, nested := remoteRepo("current"), remoteRepo("sub/project")
+	localRemote(t, current.CloneUrl)
+	provider := useWorkspaceProvider(t, current, nested, remoteRepo("excluded"))
+	writeFile(t, filepath.Join(w, ".orgitignore"), "git.example.org/team/*/*\nexcluded/\n")
+	if err := doSync(context.Background(), "git.example.org/team", true, false, false, false, NewProgressLogger("quiet")); err != nil {
+		t.Fatal(err)
+	}
+	team := filepath.Join(w, "git.example.org/team")
+	checkFile(t, filepath.Join(team, "current/tracked"), "original")
+	checkAbsent(t, nested.RepoName.LocalPathAbsolute())
+	checkAbsent(t, filepath.Join(team, "excluded"))
+
+	provider.renamed = map[string]RemoteRepo{"team/old": remoteRepo("new")}
+	for _, name := range []string{"old", "sub/project", "excluded", "removed"} {
+		git(t, w, "init", filepath.Join(team, name))
+	}
+	if err := doSync(context.Background(), "git.example.org/team", false, false, false, true, NewProgressLogger("quiet")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"new", "sub/project", "excluded"} {
+		if !isGitRepo(filepath.Join(team, name)) {
+			t.Errorf("missing checkout %s", name)
+		}
+	}
+	checkAbsent(t, filepath.Join(team, "old"))
+	checkAbsent(t, filepath.Join(team, "removed"))
+	if !isGitRepo(filepath.Join(w, ".trash/git.example.org/team/removed")) {
+		t.Error("missing removed checkout in trash")
+	}
 }
 
 func TestSyncSkipsTidyAfterIncompleteListing(t *testing.T) {

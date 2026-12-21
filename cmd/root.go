@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	ignore "github.com/sabhiram/go-gitignore"
@@ -18,12 +19,24 @@ func fileExists(path string) bool {
 	return !info.IsDir()
 }
 
-func getIgnorePatterns() *ignore.GitIgnore {
-	i, err := ignore.CompileIgnoreFile(filepath.Join(getWorkspaceDir(), ".orgitignore"))
+type ignorePatterns struct {
+	files, dirs *ignore.GitIgnore
+}
+
+func getIgnorePatterns() ignorePatterns {
+	data, err := os.ReadFile(filepath.Join(getWorkspaceDir(), ".orgitignore"))
 	if err != nil {
-		return ignore.CompileIgnoreLines()
+		data = nil
 	}
-	return i
+	lines := strings.Split(string(data), "\n")
+	files := ignore.CompileIgnoreLines(lines...)
+	// Match directories without adding a trailing slash to the path. A glob
+	// like team/*/* would otherwise match the empty child in team/project/.
+	// Normalize directory-only rules in place to preserve negation order.
+	for i, line := range lines {
+		lines[i] = strings.TrimSuffix(strings.TrimRight(line, " \r"), "/")
+	}
+	return ignorePatterns{files: files, dirs: ignore.CompileIgnoreLines(lines...)}
 }
 
 func getWorkspaceDir() string {

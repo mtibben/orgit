@@ -159,6 +159,28 @@ func TestGithubRepositoryDiscovery(t *testing.T) {
 	}
 }
 
+func TestGitHubLookupErrors(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			gh := NewGithubRepoProvider()
+			gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return apiResponse(status, "{}"), nil
+			})})
+			_, err := gh.GetRepo(context.Background(), "team/project")
+			if status == http.StatusNotFound {
+				if !errors.Is(err, ErrRepoNotFound) {
+					t.Errorf("want ErrRepoNotFound, got %v", err)
+				}
+				return
+			}
+			var apiErr *github.ErrorResponse
+			if errors.Is(err, ErrRepoNotFound) || !errors.As(err, &apiErr) || apiErr.Response.StatusCode != status {
+				t.Errorf("want original HTTP %d error, got %v", status, err)
+			}
+		})
+	}
+}
+
 func TestGitlabUserFallbackAndLookup(t *testing.T) {
 	const project = `{
 		"web_url":"https://git.example.org/user/project",

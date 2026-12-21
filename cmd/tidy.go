@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-
-	ignore "github.com/sabhiram/go-gitignore"
 )
 
 type workspaceMove struct {
@@ -45,7 +43,7 @@ func (p tidyPaths) contains(name string) bool {
 	return false
 }
 
-func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider RepoProvider, ignored *ignore.GitIgnore, logger *ProgressLogger) (tidyPlan, error) {
+func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider RepoProvider, ignored ignorePatterns, logger *ProgressLogger) (tidyPlan, error) {
 	var plan tidyPlan
 	root := group.String()
 	keep := tidyPaths{roots: make(map[string]bool), parents: make(map[string]bool)}
@@ -85,19 +83,20 @@ func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider 
 			return nil
 		}
 		if !entry.IsDir() {
-			if ignored.MatchesPath(name) {
+			if ignored.files.MatchesPath(name) {
 				keep.protect(name)
 			} else if name != root {
 				candidates = append(candidates, name)
 			}
 			return nil
 		}
-		if keep.roots[name] || ignored.MatchesPath(name+"/") || slices.Contains(ignoreDirs, entry.Name()) {
+		if keep.roots[name] || ignored.dirs.MatchesPath(name) || slices.Contains(ignoreDirs, entry.Name()) {
 			keep.protect(name)
 			return fs.SkipDir
 		}
 
-		info, err := os.Lstat(filepath.Join(getWorkspaceDir(), name, ".git"))
+		dir := filepath.Join(getWorkspaceDir(), name)
+		info, err := os.Lstat(filepath.Join(dir, ".git"))
 		if errors.Is(err, fs.ErrNotExist) {
 			if name != root {
 				candidates = append(candidates, name)
@@ -117,7 +116,15 @@ func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider 
 		}
 
 		target, err := lookupMove(ctx, provider, name)
+		if errors.Is(err, errInvalidRepoPath) {
+			keep.protect(name)
+			return fs.SkipDir
+		}
 		if errors.Is(err, ErrRepoNotFound) {
+			// Check before collapsing a missing checkout into its parent.
+			if err := checkLinkedWorktrees(dir); err != nil {
+				return err
+			}
 			candidates = append(candidates, name)
 			return fs.SkipDir
 		}
@@ -125,7 +132,10 @@ func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider 
 			return err
 		}
 		keep.protect(name)
-		if name != target && !ignored.MatchesPath(target+"/") {
+		if name != target && !ignored.dirs.MatchesPath(target) {
+			if err := checkLinkedWorktrees(dir); err != nil {
+				return err
+			}
 			keep.protect(target)
 			plan.renames = append(plan.renames, workspaceMove{name, target})
 		}
@@ -145,6 +155,22 @@ func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider 
 		last = name
 	}
 	return plan, plan.validate(ctx)
+}
+
+// Linked worktrees point back to the main checkout's .git/worktrees
+// directory. A filesystem rename would leave those links dangling.
+func checkLinkedWorktrees(dir string) error {
+	entries, err := os.ReadDir(filepath.Join(dir, ".git", "worktrees"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot check linked worktrees for %q: %w", dir, err)
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("cannot move %q with linked worktrees", dir)
+	}
+	return nil
 }
 
 func lookupMove(ctx context.Context, provider RepoProvider, name string) (string, error) {

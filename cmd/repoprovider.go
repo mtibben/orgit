@@ -24,6 +24,7 @@ var KnownGitProviders = []RepoProvider{
 }
 
 var ErrRepoNotFound = errors.New("repo not found")
+var errInvalidRepoPath = errors.New("invalid repository path")
 
 func init() {
 	glabHosts := strings.Split(os.Getenv("GITLAB_HOSTS"), ",")
@@ -94,18 +95,19 @@ func (gh GithubRepoProvider) getClient(ctx context.Context) *github.Client {
 	return github.NewClient(nil)
 }
 
-func (gh GithubRepoProvider) GetRepo(ctx context.Context, repoUrl string) (RemoteRepo, error) {
-	client := gh.getClient(ctx)
-	repoParts := strings.Split(repoUrl, "/")
-	if len(repoParts) < 2 {
-		return RemoteRepo{}, fmt.Errorf("invalid github repo url '%s'", repoUrl)
+func (gh GithubRepoProvider) GetRepo(ctx context.Context, repoPath string) (RemoteRepo, error) {
+	// GitHub has no subgroups. Taking the last two components of a nested
+	// checkout would query a different owner and could imply a false move.
+	owner, repo, ok := strings.Cut(repoPath, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return RemoteRepo{}, fmt.Errorf("%w for GitHub: %q", errInvalidRepoPath, repoPath)
 	}
 
-	owner := repoParts[len(repoParts)-2]
-	repo := repoParts[len(repoParts)-1]
-
-	r, _, err := client.Repositories.Get(ctx, owner, repo)
+	r, resp, err := gh.getClient(ctx).Repositories.Get(ctx, owner, repo)
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return RemoteRepo{}, ErrRepoNotFound
+		}
 		return RemoteRepo{}, fmt.Errorf("error getting repo %s/%s: %w", owner, repo, err)
 	}
 
