@@ -7,6 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -145,13 +146,34 @@ func addJSONFlag(cmd *cobra.Command, enabled *bool) {
 		}
 		return nil
 	}
-	cmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
-		if !*enabled {
-			return err
+}
+
+// pflag stops on the first bad flag, which can precede --json. Only on
+// parse errors, check the original arguments for the last JSON setting.
+func jsonRequested(cmd *cobra.Command, args []string) bool {
+	if cmd.Flags().Lookup("json") == nil {
+		return false
+	}
+	enabled := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			break
 		}
-		cmd.SilenceUsage, cmd.SilenceErrors = true, true
-		return invalidJSONArguments(cmd, "Invalid flags for "+cmd.CommandPath())
-	})
+		if !strings.HasPrefix(args[i], "--") {
+			continue
+		}
+		name, value, explicit := strings.Cut(args[i][2:], "=")
+		if name == "json" {
+			if !explicit {
+				enabled = true
+			} else if b, err := strconv.ParseBool(value); err == nil {
+				enabled = b
+			}
+		} else if flag := cmd.Flags().Lookup(name); !explicit && flag != nil && flag.NoOptDefVal == "" {
+			i++ // The next argument is a flag value.
+		}
+	}
+	return enabled
 }
 
 func invalidJSONArguments(cmd *cobra.Command, message string) error {

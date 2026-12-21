@@ -23,10 +23,6 @@ const listWorkerLimit = 16
 
 var ignoreDirs = []string{archiveDir, trashDir}
 
-func init() {
-	rootCmd.AddCommand(newListCommand())
-}
-
 type listOptions struct {
 	dirty, fullPath, archived, status, tree, json bool
 }

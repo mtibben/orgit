@@ -22,10 +22,6 @@ var logLevelFlag = "info"
 const archiveDir = ".archive"
 const trashDir = ".trash"
 
-func init() {
-	rootCmd.AddCommand(newSyncCommand())
-}
-
 func newSyncCommand() *cobra.Command {
 	var jsonOutput bool
 	noCloneFlag := false

@@ -134,7 +134,9 @@ orgit sync github.com/example --json
 {"repositories":[{"path":"github.com/example/project","branch":"main","dirty":true,"ahead":2,"behind":0,"staged":1,"modified":3,"untracked":0,"conflicted":0}],"errors":[]}
 ```
 
-`get --json` processes every argument in order, even after a failure. Each success reports `cloned`, `updated` or `skipped`, plus the requested ref if supplied. A skipped checkout stays untouched. Only completed checkouts with a revision include `resolved_ref` and `commit`. Use Git's credential helpers for authentication. JSON mode rejects credentials and query strings in repository URLs.
+`get --json` processes every argument in order, even after a failure. Each success reports `cloned`, `updated` or `skipped`, plus the requested ref if supplied. A skipped checkout stays untouched. Only completed checkouts with a revision include `resolved_ref` and `commit`.
+
+Use Git's credential helpers for authentication. JSON mode rejects credentials and query strings in repository URLs. To distinguish refs from credentials, include a slash in the repository path before `@`, as in `github.com/example/project@main` or `./project@main`. Git refs such as `progress-50%` are read literally.
 
 ```json
 {"repositories":[{"path":"github.com/example/project","action":"cloned","requested_ref":"latest","resolved_ref":"v1.4.2","commit":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"}],"errors":[]}

@@ -35,8 +35,9 @@ func TestSyncInterruptDuringDiscovery(t *testing.T) {
 		if mode == "json" {
 			args = append(args, "--json")
 		}
-		rootCmd.SetArgs(args)
-		main()
+		if err := newRootCommand(args).Execute(); err != nil {
+			t.Fatal(err)
+		}
 		t.Fatal("interrupted sync returned success")
 	}
 

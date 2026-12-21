@@ -119,10 +119,6 @@ func (c *getCmdContext) echoEval(shCmd string) error {
 	return nil
 }
 
-func init() {
-	rootCmd.AddCommand(newGetCommand())
-}
-
 func newGetCommand() *cobra.Command {
 	var update, jsonOutput bool
 
@@ -178,8 +174,6 @@ Arguments:
 func getJSON(out io.Writer, args []string, update bool) error {
 	report := newJSONReport()
 	for i, arg := range args {
-		// The @ delimiter is for revisions. Never interpret URL credentials
-		// as a workspace path or a requested ref.
 		repo, ref, err := parseJSONGetArg(arg)
 		if err != nil {
 			report.fail("invalid_repository", "", fmt.Sprintf("Invalid repository argument %d", i+1))
@@ -210,11 +204,26 @@ func getJSON(out io.Writer, args []string, update bool) error {
 }
 
 func parseJSONGetArg(arg string) (*url.URL, string, error) {
-	raw, err := url.Parse(arg)
-	if err != nil || raw.User != nil || raw.RawQuery != "" || strings.HasPrefix(arg, "@") {
+	// Git refs can contain literal percent signs and additional @ characters.
+	// Only the repository portion follows URL escaping rules.
+	location, ref, hasRef := strings.Cut(arg, "@")
+	if location == "" || strings.Contains(arg, "?") {
 		return nil, "", errInvalidRepoPath
 	}
-	return parseArgsForGetCmd(arg)
+	// An @ before the first path separator could introduce a host after
+	// credentials, even without a scheme. Never report that prefix as a path.
+	_, hostPath, hasScheme := strings.Cut(location, "://")
+	if !hasScheme {
+		hostPath = strings.TrimPrefix(location, "//")
+	}
+	if hasRef && !strings.Contains(hostPath, "/") {
+		return nil, "", errInvalidRepoPath
+	}
+	repo, err := getGitUrl(location)
+	if err != nil || repo.User != nil {
+		return nil, "", errInvalidRepoPath
+	}
+	return repo, ref, nil
 }
 
 func (c *getCmdContext) recordCheckout() {

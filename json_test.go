@@ -11,8 +11,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/spf13/cobra"
 )
 
 // Decode the wire format separately so missing keys (including zero values),
@@ -41,9 +39,7 @@ func decodeOutput(t *testing.T, data []byte) commandOutput {
 
 func runJSON(t *testing.T, wantError bool, args ...string) commandOutput {
 	t.Helper()
-	root := &cobra.Command{Use: "orgit"}
-	root.AddCommand(newGetCommand(), newSyncCommand(), newListCommand())
-	root.SetArgs(args)
+	root := newRootCommand(args)
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
@@ -66,6 +62,41 @@ func TestJSONInvalidArguments(t *testing.T) {
 		got := runJSON(t, true, args...)
 		if len(got.Repositories) != 0 || got.Errors[0].Code != "invalid_arguments" {
 			t.Errorf("unexpected usage error for %v: %+v", args, got)
+		}
+	}
+}
+
+func TestJSONFlagErrors(t *testing.T) {
+	for _, command := range []string{"get", "list", "sync"} {
+		for _, flags := range [][]string{
+			{"--unknown", "--json"},
+			{"--json", "--unknown"},
+			{"--unknown", "--json=true"},
+			{"--unknown", "--json=false", "--json"},
+		} {
+			t.Run(command+"/"+strings.Join(flags, " "), func(t *testing.T) {
+				got := runJSON(t, true, append([]string{command}, flags...)...)
+				if len(got.Repositories) != 0 || len(got.Errors) != 1 || got.Errors[0].Code != "invalid_arguments" {
+					t.Fatalf("unexpected flag error: %+v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestTextFlagErrors(t *testing.T) {
+	for _, args := range [][]string{
+		{"list", "--unknown", "--", "--json"},
+		{"get", "--unknown", "--json=false"},
+		{"get", "--json", "--unknown", "--json=false"},
+		{"sync", "--unknown", "--log-level", "--json"},
+	} {
+		root := newRootCommand(args)
+		var stdout, stderr bytes.Buffer
+		root.SetOut(&stdout)
+		root.SetErr(&stderr)
+		if err := root.Execute(); err == nil || !strings.Contains(stderr.String(), "unknown flag") || json.Valid(stdout.Bytes()) {
+			t.Errorf("%v: got %v, stdout %q, stderr %q", args, err, stdout.String(), stderr.String())
 		}
 	}
 }
@@ -107,6 +138,49 @@ func TestJSONList(t *testing.T) {
 	got = runJSON(t, false, "list", "--archived", "--full-path", "--json")
 	if !reflect.DeepEqual(got.Repositories, []map[string]any{{"path": filepath.Join(w, ".archive/team/old")}}) {
 		t.Fatal(got)
+	}
+}
+
+func TestJSONGetRejectsCredentials(t *testing.T) {
+	w := gitWorkspace(t)
+	for _, arg := range []string{
+		"test-secret@github.com/example/project",
+		"user:test-secret@git.example.org/team/project@latest",
+		"https://test-secret@github.com/example/project@main",
+		"//test-secret@git.example.org/team/project",
+		"test-secret%2Fvalue@git.example.org/team/project",
+		"https://example.org/team/project?token=test-secret",
+	} {
+		t.Run(arg, func(t *testing.T) {
+			got := runJSON(t, true, "get", "--json", arg)
+			if len(got.Repositories) != 0 || len(got.Errors) != 1 || got.Errors[0].Code != "invalid_repository" || got.Errors[0].Path != "" {
+				t.Fatalf("unexpected credential error: %+v", got)
+			}
+		})
+	}
+	if entries, err := os.ReadDir(w); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected workspace changes: %v, %v", entries, err)
+	}
+}
+
+func TestJSONGetLiteralRef(t *testing.T) {
+	gitWorkspace(t)
+	const name = "github.com/example/project"
+	remote := localRemote(t, "https://"+name+".git")
+	const ref = "progress-50%"
+	git(t, remote, "branch", ref)
+	commit := git(t, remote, "rev-parse", "HEAD")
+	git(t, remote, "commit", "--allow-empty", "-m", "advance")
+	got := runJSON(t, false, "get", "--json", name+"@"+ref)
+	want := []map[string]any{{"path": name, "action": "cloned", "requested_ref": ref, "resolved_ref": ref, "commit": commit}}
+	if !reflect.DeepEqual(got.Repositories, want) {
+		t.Fatalf("unexpected checkout: %+v", got)
+	}
+	const another = "topic/build@25%"
+	git(t, remote, "branch", another)
+	got = runJSON(t, false, "get", "--json", "--update", "https://"+name+".git@"+another)
+	if row := got.Repositories[0]; row["requested_ref"] != another || row["resolved_ref"] != another || row["commit"] != git(t, remote, "rev-parse", "HEAD") {
+		t.Fatalf("unexpected update: %+v", got)
 	}
 }
 
