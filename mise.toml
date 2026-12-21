@@ -1,0 +1,49 @@
+[tools]
+go = "1.26.10"
+golangci-lint = "2.16.0"
+
+[tasks.build]
+description = "Build orgit in the repository root"
+run = "go build -o orgit ."
+
+[tasks.install]
+description = "Install orgit in ~/bin"
+run = ['mkdir -p "$HOME/bin"', 'go build -o "$HOME/bin/orgit" .']
+
+[tasks.lint]
+description = "Verify the lint configuration and check the Go code"
+run = ["golangci-lint config verify", "golangci-lint run ./..."]
+
+[tasks.fmt]
+description = "Format Go files and organize imports"
+run = "golangci-lint fmt ./..."
+
+[tasks.test]
+description = "Run the Go tests"
+run = "go test ./..."
+
+[tasks."test:race"]
+description = "Run tests with race detection and report statement coverage"
+run = ["go test -race -coverprofile=coverage.out ./...", "go tool cover -func=coverage.out"]
+
+[tasks."check:build"]
+description = "Cross-compile for Linux, macOS and Windows"
+env = { CGO_ENABLED = "0" }
+run = [
+  "GOOS=linux GOARCH=amd64 go build -o /dev/null .",
+  "GOOS=darwin GOARCH=arm64 go build -o /dev/null .",
+  "GOOS=windows GOARCH=amd64 go build -o /dev/null .",
+]
+
+[tasks.check]
+description = "Run all pull request checks"
+depends = ["lint", "test", "test:race", "check:build"]
+
+[tasks.bench]
+description = "Run the Go benchmarks and report allocations"
+run = "go test -run '^$' -bench=. -benchmem ./..."
+
+[tasks.release]
+description = "Build a draft release with GoReleaser"
+tools = { goreleaser = "2.17.1" }
+run = "goreleaser release --clean"

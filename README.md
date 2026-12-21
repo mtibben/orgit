@@ -49,16 +49,26 @@ Either
 
 ## Development
 
-Run `make check` to run all the checks used for pull requests. You can also run each check separately.
+For development, [install mise](https://mise.jdx.dev/getting-started.html) and review [mise.toml](mise.toml) before trusting it. You can still install orgit directly with `go install`.
 
-| Target | What it checks |
+```shell
+mise trust
+mise install
+mise run check
+```
+
+`mise run check` runs the same four checks as CI in parallel. Run them individually with `mise run lint`, `mise run test`, `mise run test:race` or `mise run check:build`. Race detection writes statement coverage to `coverage.out`. The build check cross-compiles for Linux, macOS and Windows.
+
+| Command | Purpose |
 | --- | --- |
-| `make lint` | Linter configuration, Go formatting, imports and static analysis |
-| `make test` | Go tests using local Git repositories and simulated API responses |
-| `make test-race` | Race detection and statement coverage, saved to `coverage.out` |
-| `make check-build` | Cross-compilation for Linux, macOS and Windows |
+| `mise run build` | Build `./orgit` |
+| `mise run install` | Build and install `~/bin/orgit` |
+| `mise run fmt` | Format Go files and organize imports |
+| `mise run bench` | Run benchmarks and report allocations |
+| `mise run release --snapshot` | Build release binaries locally without publishing |
+| `mise run release` | Create a draft GitHub release from a tag |
 
-Install the [golangci-lint binary](https://golangci-lint.run/docs/welcome/install/local/) at the version in `.tool-versions`. CI reads the same file. With mise, run `mise exec -- make check`. If a diagnostic needs an exception, limit it to the affected line and explain why it is safe to ignore.
+The release task installs its pinned GoReleaser version on demand and cleans `dist/` before building. If a lint diagnostic needs an exception, limit it to the affected line and explain why it is safe to ignore.
 
 ## Example use
 
