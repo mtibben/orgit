@@ -64,7 +64,8 @@ func newShellCmd(shCmd string) *exec.Cmd {
 func (c *getCmdContext) doExec(shCmd string) (string, error) {
 	cmd := c.shellCommand(shCmd)
 	cmd.Dir = c.workingDir
-	out, err := cmd.CombinedOutput()
+	// Keep Git trace lines and warnings out of refs and configuration values.
+	out, err := cmd.Output()
 	if err != nil {
 		err = fmt.Errorf("error executing '%s' in directory '%s': %w", shCmd, c.workingDir, err)
 	}
@@ -309,8 +310,10 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 var errNoCommits = fmt.Errorf("no commits")
 
 func (c *getCmdContext) hasNoCommits() bool {
-	logOut, err := c.doExec(`git log -n 1`)
-	return err != nil && strings.Contains(logOut, "does not have any commits yet")
+	_, err := c.doExec(`git log -n 1`)
+	// Output saves Git's failure diagnostic on the wrapped ExitError.
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "does not have any commits yet")
 }
 
 func (c *getCmdContext) getDefaultBranchName() (string, error) {
