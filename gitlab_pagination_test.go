@@ -55,6 +55,41 @@ func TestGitlabEagerWithoutTotal(t *testing.T) {
 	}
 }
 
+func TestGitlabJumpBeyondWindow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	repos := make(chan remoteRepo, 3)
+	skipped := make(chan struct{}, 2)
+	err := listGitlabProjects(ctx, repos, func(ctx context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
+		switch page {
+		case 1:
+			return nil, &gitlab.Response{NextPage: 7}, nil
+		case 2, 3:
+			<-ctx.Done()
+			skipped <- struct{}{}
+			return nil, nil, ctx.Err()
+		case 7:
+			// Both skipped requests must stop before this page can finish.
+			for range 2 {
+				select {
+				case <-skipped:
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			}
+			return []*gitlab.Project{{RepositoryAccessLevel: "disabled"}, {WebURL: "https://git.example.org/team/current"}}, &gitlab.Response{TotalPages: 7}, nil
+		default:
+			return nil, nil, gitlab.ErrNotFound
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repos) != 1 || (<-repos).name.path != "team/current" {
+		t.Fatal("expected only the enabled project from page 7")
+	}
+}
+
 func TestGitlabSpeculativeFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

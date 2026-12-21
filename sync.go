@@ -135,38 +135,9 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 	logger.setActivity(listing)
 	logger.info(fmt.Sprintf("%s (syncing to %s)", listing, repoPath.localPathAbsolute()))
 	workers := newSyncReposWorkerPool(ctx, clone, update, archive, logger)
-	repos := make(chan remoteRepo, remoteReposChannelSize)
-	var listErr error
-	go func() {
-		listErr = provider.listRepos(ctx, repoPath.path, archive, repos)
-		close(repos)
-	}()
-
-	// Normal sync streams work as pages arrive. Tidy needs the whole listing
-	// before it can tell whether a missing checkout is actually a rename.
-	var pending []syncTarget
-	var targetErr error
-	for repo := range repos {
-		if ctx.Err() != nil {
-			continue
-		}
-		target, parseErr := repo.target()
-		if parseErr != nil {
-			targetErr = parseErr
-			continue
-		}
-		if workers.canIgnore(target) {
-			continue
-		}
-		if tidy {
-			pending = append(pending, target)
-		} else {
-			workers.submit(target)
-		}
-	}
+	pending, listErr := workers.discover(ctx, provider, repoPath, tidy)
 
 	var plan tidyPlan
-	listErr = errors.Join(listErr, targetErr)
 	if listErr != nil {
 		if logger.report != nil && ctx.Err() == nil {
 			logger.report.fail("discovery_failed", "", "Could not list remote repositories")
@@ -182,16 +153,7 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 			logger.report.fail("tidy_failed", "", "Could not prepare workspace or move repositories")
 		}
 		if err == nil {
-			// A rename can bring an archived checkout into place. Count the
-			// full batch now, before enqueue can block on a busy worker pool.
-			pending = slices.DeleteFunc(pending, workers.skipArchive)
-			logger.addTotalToProgress(len(pending))
-			for _, repo := range pending {
-				if ctx.Err() != nil {
-					break
-				}
-				workers.enqueue(repo)
-			}
+			workers.submitBatch(ctx, pending)
 		}
 	}
 
@@ -275,6 +237,52 @@ func (p *syncReposWorkerPool) skipArchive(r syncTarget) bool {
 		return true
 	}
 	return !exists
+}
+
+func (p *syncReposWorkerPool) discover(ctx context.Context, provider repoProvider, group repoName, tidy bool) ([]syncTarget, error) {
+	repos := make(chan remoteRepo, remoteReposChannelSize)
+	var listErr error
+	go func() {
+		listErr = provider.listRepos(ctx, group.path, p.archiveRepos, repos)
+		close(repos)
+	}()
+
+	// Normal sync streams work as pages arrive. Tidy needs the whole listing
+	// before it can tell whether a missing checkout is actually a rename.
+	var pending []syncTarget
+	var targetErr error
+	for repo := range repos {
+		if ctx.Err() != nil {
+			continue
+		}
+		target, parseErr := repo.target()
+		if parseErr != nil {
+			targetErr = parseErr
+			continue
+		}
+		if p.canIgnore(target) {
+			continue
+		}
+		if tidy {
+			pending = append(pending, target)
+		} else {
+			p.submit(target)
+		}
+	}
+	return pending, errors.Join(listErr, targetErr)
+}
+
+// A rename can bring an archived checkout into place. Count the full batch
+// after moves and before enqueue can block on a busy worker pool.
+func (p *syncReposWorkerPool) submitBatch(ctx context.Context, pending []syncTarget) {
+	pending = slices.DeleteFunc(pending, p.skipArchive)
+	p.progressWriter.addTotalToProgress(len(pending))
+	for _, repo := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		p.enqueue(repo)
+	}
 }
 
 // Streaming sync discovers and counts one repository at a time.
