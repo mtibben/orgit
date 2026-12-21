@@ -266,18 +266,13 @@ func (c *getCmdContext) isDetachedHead() (bool, error) {
 	return out == "HEAD", nil
 }
 
-func (c *getCmdContext) isSymbolicRef(ref string) bool {
-	err := c.echoEvalf(`git symbolic-ref %s`, ref)
-	return err == nil
-}
-
 func (c *getCmdContext) fixRemoteConfig(gitUrl *url.URL) error {
 	remoteOriginUrl, err := c.doExec(`git config --get remote.origin.url`)
 	if err != nil {
 		return fmt.Errorf("error getting remote origin url: %w", err)
 	}
 	if remoteOriginUrl != gitUrl.String() {
-		err := c.echoEvalf(`git remote set-url origin %s`, gitUrl.String())
+		err := c.echoEvalf(`git remote set-url origin %s`, shellArg(gitUrl.String()))
 		if err != nil {
 			return fmt.Errorf("error setting remote origin url: %w", err)
 		}
@@ -302,8 +297,17 @@ func (c *getCmdContext) stash() error {
 	return nil
 }
 
-func (c *getCmdContext) isABranch(branchOrCommit string) bool {
-	return !c.isSymbolicRef(branchOrCommit)
+// Pass paths and refs as single arguments through sh, including literal quotes.
+func shellArg(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+func (c *getCmdContext) checkout(ref string) error {
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("invalid checkout ref %q", ref)
+	}
+	// A missing ref must not be interpreted as a path to restore.
+	return c.echoEvalf(`git checkout %s --`, shellArg(ref))
 }
 
 func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
@@ -347,12 +351,17 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 		return fmt.Errorf("error stashing: %w", err)
 	}
 
-	err = c.echoEvalf(`git checkout %s`, branchOrCommit)
+	err = c.checkout(branchOrCommit)
 	if err != nil {
 		return fmt.Errorf("error checking out branch '%s': %w", branchOrCommit, err)
 	}
 
-	if c.isABranch(branchOrCommit) {
+	// Tags and commit IDs leave HEAD detached and have no upstream to merge.
+	isDetachedHead, err = c.isDetachedHead()
+	if err != nil {
+		return fmt.Errorf("error checking HEAD after checkout: %w", err)
+	}
+	if !isDetachedHead {
 		err = c.echoEvalf(`git merge --ff-only @{u}`)
 		if err != nil {
 			return fmt.Errorf("error fast-forwarding branch '%s': %w", branchOrCommit, err)
@@ -362,15 +371,15 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 }
 
 func (c *getCmdContext) doClone(gitUrl, branchOrCommit string) error {
-	destinationDir := c.WorkingDir
-	c.WorkingDir = ""
+	clone := *c
+	clone.WorkingDir = ""
 
-	err := c.echoEvalf(`git clone --recursive %s %s`, gitUrl, destinationDir)
+	err := clone.echoEvalf(`git clone --recursive -- %s %s`, shellArg(gitUrl), shellArg(c.WorkingDir))
 	if err != nil {
-		return fmt.Errorf("error cloning '%s' into '%s': %w", gitUrl, destinationDir, err)
+		return fmt.Errorf("error cloning '%s' into '%s': %w", gitUrl, c.WorkingDir, err)
 	}
 	if branchOrCommit != "" {
-		return c.echoEvalf(`git checkout %s`, branchOrCommit)
+		return c.checkout(branchOrCommit)
 	}
 
 	return nil

@@ -183,3 +183,76 @@ func TestGetUpdateRejectsDivergedHistory(t *testing.T) {
 	}
 	checkFile(t, filepath.Join(dir, "tracked"), "local")
 }
+
+func TestGetChecksOutRefInClone(t *testing.T) {
+	gitWorkspace(t)
+	repo := mustParseGitRepo("https://git.example.org/team/project.git")
+	remote := localRemote(t, repo.String())
+	git(t, remote, "tag", "v1.0.0")
+	git(t, remote, "branch", "topic")
+	first := git(t, remote, "rev-parse", "HEAD")
+	writeFile(t, filepath.Join(remote, "tracked"), "new")
+	git(t, remote, "commit", "-am", "advance trunk")
+
+	// A checkout in the calling directory would also succeed here.
+	caller := t.TempDir()
+	git(t, caller, "init", "-b", "caller")
+	git(t, caller, "commit", "--allow-empty", "-m", "caller")
+	git(t, caller, "tag", "v1.0.0")
+	git(t, caller, "branch", "topic")
+	prev, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(caller); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(prev); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	for _, ref := range []string{"v1.0.0", "topic", first, "missing"} {
+		t.Run(ref, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "project's clone")
+			c := getCmdContext{WorkingDir: dest, shellCommand: newShellCmd, CmdEchoFunc: func(string, string) {}, Stderr: io.Discard}
+			err := c.doGet(repo, ref, false)
+			if branch := git(t, caller, "branch", "--show-current"); branch != "caller" {
+				t.Fatalf("checkout changed the calling repository to %q", branch)
+			}
+			if ref == "missing" {
+				if err == nil || !strings.Contains(err.Error(), dest) {
+					t.Fatalf("expected checkout error in %q, got %v", dest, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := git(t, dest, "rev-parse", "HEAD"); got != first {
+				t.Errorf("HEAD = %s, want %s", got, first)
+			}
+			if c.WorkingDir != dest {
+				t.Errorf("working directory = %q, want %q", c.WorkingDir, dest)
+			}
+		})
+	}
+}
+
+func TestGetUpdateToTagSkipsUpstreamMerge(t *testing.T) {
+	gitWorkspace(t)
+	repo := mustParseGitRepo("https://git.example.org/team/project.git")
+	remote := localRemote(t, repo.String())
+	git(t, remote, "tag", "v1")
+	writeFile(t, filepath.Join(remote, "tracked"), "newer")
+	git(t, remote, "commit", "-am", "advance trunk")
+	if err := getProject(t, repo, false); err != nil {
+		t.Fatal(err)
+	}
+	c := getCmdContext{WorkingDir: getLocalDir(repo), shellCommand: newShellCmd, CmdEchoFunc: func(string, string) {}, Stderr: io.Discard}
+	if err := c.doGet(repo, "v1", true); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, filepath.Join(c.WorkingDir, "tracked"), "original")
+}
