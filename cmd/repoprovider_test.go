@@ -25,11 +25,16 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestGitlabAPIHost(t *testing.T) {
-	client, err := NewGitlabRepoProvider("git.example.org").getClient()
-	if err != nil {
+	t.Setenv("GITLAB_HOST", "git.example.org")
+	t.Setenv("GITLAB_TOKEN", "test-token")
+	gl := NewGitlabRepoProvider("git.example.org")
+	if err := gl.initClient(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := client.BaseURL().String(); got != "https://git.example.org/api/v4/" {
+	if !gl.authenticated {
+		t.Fatal("expected a token for the configured GitLab host")
+	}
+	if got := gl.client.BaseURL().String(); got != "https://git.example.org/api/v4/" {
 		t.Fatalf("unexpected API URL %s", got)
 	}
 }
@@ -238,8 +243,8 @@ func TestGitlabUserFallbackAndLookup(t *testing.T) {
 	if err != nil || got != want {
 		t.Errorf("lookup returned %+v, %v, want %+v", got, err, want)
 	}
-	if _, err := gl.GetRepo(context.Background(), "user/missing"); !errors.Is(err, ErrRepoNotFound) {
-		t.Errorf("missing repository returned %v, want ErrRepoNotFound", err)
+	if _, err := gl.GetRepo(context.Background(), "user/missing"); !errors.Is(err, errRepoVisibilityUnknown) {
+		t.Errorf("anonymous lookup returned %v, want unknown visibility", err)
 	}
 }
 

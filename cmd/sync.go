@@ -105,7 +105,7 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 	if err != nil {
 		return err
 	}
-	repoProvider, err := RepoProviderFor(repoPath.String())
+	repoProvider, err := repoProviderFor(ctx, repoPath.String())
 	if err != nil {
 		return err
 	}

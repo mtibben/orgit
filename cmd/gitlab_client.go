@@ -16,7 +16,15 @@ import (
 func newGitlabClient(token string, options ...gitlab.ClientOptionFunc) (*gitlab.Client, error) {
 	limiter := &gitlabLimiter{}
 	options = append(options, gitlab.WithCustomLimiter(limiter), gitlab.WithResponseLogHook(limiter.observe))
-	return gitlab.NewClient(token, options...)
+	if token != "" {
+		// GitLab accepts both OAuth and personal access tokens as bearer tokens.
+		return gitlab.NewOAuthClient(token, options...)
+	}
+	// NewClient sets PRIVATE-TOKEN even for an empty token.
+	options = append(options, gitlab.WithRequestLogHook(func(_ retryablehttp.Logger, req *http.Request, _ int) {
+		req.Header.Del("Private-Token")
+	}))
+	return gitlab.NewClient("", options...)
 }
 
 type gitlabLimiter struct {

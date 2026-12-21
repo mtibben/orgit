@@ -38,7 +38,7 @@ With `orgit sync --tidy`, orgit checks for renamed repositories before cloning s
 
 Tidy leaves nested GitHub checkouts outside the usual `github.com/owner/repo` layout in place. Sync refuses to move or archive a main checkout with linked worktrees because moving it would break their Git links. Use `git worktree list` in the main checkout to see which worktrees are registered.
 
-GitHub can return 404 for a private repository even when Git can fetch it over SSH. Tidy keeps the checkout if the API lookup was anonymous. With an API token, tidy treats a 404 as a missing repository, so make sure the token can see all your private repositories before running `--tidy`.
+GitHub and GitLab can return 404 for a private repository even when Git can fetch it over SSH. Tidy keeps the checkout if the API lookup was anonymous. With an API token, tidy treats a 404 as a missing repository, so make sure the selected account can see all your private repositories before running `--tidy`.
 
 ## Installing
 
@@ -127,16 +127,26 @@ With `--tree --full-path`, the absolute workspace path appears once at the top. 
 
 ### Authentication
 
-On macOS and Linux, `orgit sync` runs Git jobs in parallel without a terminal. Configure an HTTPS credential helper or load your SSH key into an agent before syncing. For a new SSH host, run `git ls-remote <repository-url>` in your terminal to verify the host key.
+`orgit sync` queries the hosting service's API to discover repositories. If you're already signed in with the [GitHub CLI](https://cli.github.com/manual/gh_auth_token) or [GitLab CLI](https://docs.gitlab.com/cli/auth/login/), orgit can reuse that login. It checks these sources in order, once per sync.
 
-In order to use the `orgit sync` command, you'll need to use the GitHub or GitLab API. You can set up authentication for GitHub and GitLab using your `.netrc` file.
+| Priority | GitHub | GitLab |
+| --- | --- | --- |
+| 1. Environment | `GH_TOKEN`, then `GITHUB_TOKEN` | `GITLAB_TOKEN`, then `GLAB_TOKEN`, then `GITLAB_ACCESS_TOKEN` |
+| 2. `~/.netrc` | `api.github.com` | Exact GitLab host |
+| 3. Saved CLI login | `gh` for `github.com` | `glab` Git credential helper for the requested host |
+| 4. Anonymous | Public repositories | Public repositories |
 
-For example:
+If the API rejects a token, sync reports the error without switching accounts. Authenticated GitLab sync keeps the existing minimum Developer access requirement.
+
+GitLab environment tokens apply to `gitlab.com` by default. For a self-hosted instance, add its hostname to `GITLAB_HOSTS`. If using an environment token, also set `GITLAB_HOST` to the single host that owns it. For example, with `GITLAB_TOKEN` supplied by your CI secret store, run
+
+```shell
+GITLAB_HOSTS=git.example.org GITLAB_HOST=git.example.org orgit sync git.example.org/team
 ```
-machine github.com
-  login PRIVATE-TOKEN
-  password <YOUR-GITHUB-PERSONAL-ACCESS-TOKEN>
 
+To use `~/.netrc`, put the API token in the password field for the relevant host.
+
+```text
 machine api.github.com
   login PRIVATE-TOKEN
   password <YOUR-GITHUB-PERSONAL-ACCESS-TOKEN>
@@ -146,6 +156,7 @@ machine gitlab.com
   password <YOUR-GITLAB-PERSONAL-ACCESS-TOKEN>
 ```
 
+Git handles authentication for clones and fetches separately. On macOS and Linux, `orgit sync` runs Git jobs in parallel without a terminal. Configure an HTTPS credential helper or load your SSH key into an agent before syncing. For a new SSH host, run `git ls-remote <repository-url>` in your terminal to verify the host key.
 
 ## Tips
 
@@ -177,7 +188,7 @@ If you wish to use SSH transport instead of HTTPS, you can override the URL in y
  - ~report skipped repositories separately in sync statistics~ done
  - ~list --status~ done
  - ~list --tree~ done
- - oauth2 authentication
+ - ~reuse existing OAuth logins through the GitHub and GitLab CLIs~ done
  - ~`@latest` = the tag with the highest stable semantic version~ done
  - better tests
 
