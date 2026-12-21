@@ -57,6 +57,19 @@ orgit sync github.com/my-org             # Clone all repos from the remote org i
 orgit list                               # List all local repos in the workspace
 ```
 
+### Get the latest stable release
+
+```shell
+orgit get github.com/example/project@latest
+orgit get --update github.com/example/project@latest
+```
+
+`@latest` selects the highest stable semantic version among the remote's Git tags. Both `v1.10.0` and `1.10.0` qualify. Given `v1.9.0`, `v1.10.0` and `v2.0.0-rc.1`, orgit selects `v1.10.0`. It skips prereleases and incomplete versions such as `v2` or `v2.1`. Build metadata does not affect precedence. If multiple tags have the same precedence, the alphabetically first tag wins.
+
+The checkout has a detached HEAD. As with other `get` requests, an existing checkout stays untouched unless you pass `--update`. Before switching releases, orgit stashes tracked and untracked changes. If you make commits on a detached HEAD, create a branch for them before updating. An update from a detached HEAD requires a stable tag at that commit that still matches the remote.
+
+If no stable version is available, orgit reports an error before cloning or stashing. Only `@latest` queries the remote for release tags. Use `@refs/tags/latest` to request a tag literally named `latest`.
+
 ### Check repository status
 
 Use `orgit list --status` to see branches and uncommitted changes across your workspace.
@@ -165,7 +178,7 @@ If you wish to use SSH transport instead of HTTPS, you can override the URL in y
  - ~list --status~ done
  - ~list --tree~ done
  - oauth2 authentication
- - `@latest` = the tag with the highest semver version
+ - ~`@latest` = the tag with the highest stable semantic version~ done
  - better tests
 
 ## Prior art and inspiration

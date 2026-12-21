@@ -13,6 +13,10 @@ func TestGetArgs(t *testing.T) {
 		input, path, ref string
 	}{
 		{"github.com/user/project@commit", "github.com/user/project", "commit"},
+		{"github.com/user/project@latest", "github.com/user/project", "latest"},
+		{"gitlab.com/group/team/project@latest", "gitlab.com/group/team/project", "latest"},
+		{"https://example.org/team/repo.git@latest", "example.org/team/repo", "latest"},
+		{"github.com/user/project@refs/tags/latest", "github.com/user/project", "refs/tags/latest"},
 		{"github.com/user/project", "github.com/user/project", ""},
 		{"github.com/org/group/project", "github.com/org/group/project", ""},
 		{"github.com/org/group/project/", "github.com/org/group/project", ""},
