@@ -28,6 +28,10 @@ Note that `orgit` always uses:
  - `origin` as the default remote
  - `https` as the git transport. To use SSH instead, override the URL in your `.gitconfig` (see example below)
 
+During `orgit sync`, the live counter tracks finished operations, including archives and failures. The final summary lists how many repositories were cloned, updated, skipped, archived or failed. Skipped repositories count toward the summary total only. Repositories excluded by `.orgitignore` and archived repositories without a local checkout are left out of both totals.
+
+If you cancel a sync, the summary shows unfinished operations separately. Use `--log-level quiet` to suppress the summary.
+
 With `orgit sync --tidy`, orgit checks for renamed repositories before cloning so local branches and stashes follow the checkout. It moves missing repositories and loose files to `$ORGIT_WORKSPACE/.trash` after a successful sync. An empty or fully ignored listing skips cleanup. If a move destination already exists, resolve the conflict and rerun sync.
 
 Tidy leaves nested GitHub checkouts outside the usual `github.com/owner/repo` layout in place. Sync refuses to move or archive a main checkout with linked worktrees because moving it would break their Git links. Use `git worktree list` in the main checkout to see which worktrees are registered.
@@ -107,7 +111,7 @@ If you wish to use SSH transport instead of HTTPS, you can override the URL in y
  - ~--tidy: - find directories not part of remote~
  - ~handle moved repos~
  - ~reuse moved checkouts before cloning~ done
- - don't include skipped updates in stats
+ - ~report skipped repositories separately in sync statistics~ done
  - list --status --tree
  - oauth2 authentication
  - `@latest` = the tag with the highest semver version
