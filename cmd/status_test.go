@@ -182,6 +182,26 @@ func TestListStatusFlagsAndOrder(t *testing.T) {
 	}
 }
 
+func TestListDirtyWhenGitHidesUntrackedFiles(t *testing.T) {
+	w := gitWorkspace(t)
+	git(t, w, "config", "--global", "status.showUntrackedFiles", "no")
+	for _, name := range []string{"project", "ignored-only", "clean"} {
+		git(t, w, "init", "-b", "main", filepath.Join(w, name))
+	}
+	writeFile(t, filepath.Join(w, "project/new/one"), "first")
+	writeFile(t, filepath.Join(w, "project/new/two"), "second")
+	writeFile(t, filepath.Join(w, "ignored-only/.git/info/exclude"), "build/\n")
+	writeFile(t, filepath.Join(w, "ignored-only/build/output"), "ignored")
+
+	if got := listOutput(t, "--dirty"); got != "project" {
+		t.Errorf("dirty paths = %q, want only project", got)
+	}
+	const want = "REPOSITORY BRANCH STATUS\nproject main 2 untracked"
+	if got := listOutput(t, "--dirty", "--status"); got != want {
+		t.Errorf("dirty status = %q, want %q", got, want)
+	}
+}
+
 func TestListStatusErrorKeepsOtherRows(t *testing.T) {
 	w := gitWorkspace(t)
 	writeFile(t, filepath.Join(w, "broken/.git/file"), "invalid")

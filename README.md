@@ -71,6 +71,8 @@ github.com/example/web    feature/ui             3 modified, 1 untracked
 
 Combine `--status` with `--dirty` to show only repositories with staged, modified, untracked or conflicted files. A file with staged and unstaged edits counts in both categories. Commits ahead or behind alone don't make a repository dirty.
 
+With or without `--status`, `--dirty` includes untracked files even when Git's `status.showUntrackedFiles` is set to `no`. Git's ignore rules still apply.
+
 Use `--archived` to inspect archived repositories or `--full-path` to print absolute paths. Without `--status`, `orgit list` still prints one path per line for use in scripts. If a status check fails, orgit prints the other results, reports the error on stderr and exits with a nonzero status.
 
 

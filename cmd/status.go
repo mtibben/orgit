@@ -52,6 +52,10 @@ func readRepoStatus(ctx context.Context, dir string, details bool) (repoStatus, 
 	args := []string{"--no-optional-locks", "status", "--porcelain=v2", "-z"}
 	if details {
 		args = append(args, "--branch", "--ahead-behind", "--untracked-files=all")
+	} else {
+		// Override status.showUntrackedFiles for both formats. The dirty
+		// filter only needs to know that an untracked directory exists.
+		args = append(args, "--untracked-files=normal")
 	}
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
