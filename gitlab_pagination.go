@@ -1,0 +1,167 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"strconv"
+	"sync"
+
+	gitlab "github.com/xanzy/go-gitlab"
+)
+
+const gitlabPageLimit = 3
+
+type fetchGitlabPage func(context.Context, int) ([]*gitlab.Project, *gitlab.Response, error)
+
+type gitlabPage struct {
+	number   int
+	projects []*gitlab.Project
+	response *gitlab.Response
+	err      error
+}
+
+type gitlabRequest struct {
+	cancel context.CancelFunc
+	result *gitlabPage
+}
+
+// A missing total allows non-contiguous next pages. Once GitLab supplies
+// a total, a gap or early end could let tidy act on an incomplete listing.
+func (p gitlabPage) pagination(last int) (int, int, error) {
+	r := p.response
+	if last == 0 {
+		last = r.TotalPages
+	}
+	if r.CurrentPage != 0 && r.CurrentPage != p.number {
+		return 0, 0, fmt.Errorf("requested GitLab page %d, received %d", p.number, r.CurrentPage)
+	}
+	if r.TotalPages != 0 && r.TotalPages != last {
+		return 0, 0, fmt.Errorf("GitLab page count changed from %d to %d", last, r.TotalPages)
+	}
+	next := r.NextPage
+	// The SDK reports zero for both an absent and a malformed header.
+	if next == 0 && r.Response != nil {
+		if raw := r.Header.Get("X-Next-Page"); raw != "" && raw != "0" {
+			return 0, 0, fmt.Errorf("invalid GitLab next page after page %d", p.number)
+		}
+	}
+	if r.NextLink != "" {
+		// Use only the page number. All requests stay on the original endpoint.
+		link, err := url.Parse(r.NextLink)
+		if err != nil {
+			return 0, 0, fmt.Errorf("invalid GitLab next link on page %d", p.number)
+		}
+		n, err := strconv.Atoi(link.Query().Get("page"))
+		if err != nil || n <= 0 || (next != 0 && n != next) {
+			return 0, 0, fmt.Errorf("inconsistent GitLab next link on page %d", p.number)
+		}
+		next = n
+	}
+	if last != 0 {
+		want := 0
+		if p.number < last {
+			want = p.number + 1
+		}
+		if p.number > last || next != want {
+			return 0, 0, fmt.Errorf("inconsistent GitLab pagination on page %d of %d (next %d)", p.number, last, next)
+		}
+	} else if next != 0 && next <= p.number {
+		return 0, 0, fmt.Errorf("invalid next GitLab page %d after %d", next, p.number)
+	}
+	return next, last, nil
+}
+
+func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch fetchGitlabPage) error {
+	requestCtx, stop := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() {
+		stop()
+		workers.Wait()
+	}()
+
+	// Only the reader owns the window. Completed pages and cancelled requests
+	// still occupy a slot until consumed, so a stalled page bounds read-ahead.
+	pending := make(map[int]*gitlabRequest)
+	results := make(chan gitlabPage, gitlabPageLimit)
+	itemCount := -1
+	for page, last := 1, 0; page != 0; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for n, req := range pending {
+			if n < page || (last != 0 && n > last) {
+				req.cancel()
+				if req.result != nil {
+					delete(pending, n)
+				}
+				continue
+			}
+			// A speculative error matters only once the page is required.
+			if req.result != nil && req.result.err != nil && (n == page || last != 0) {
+				return req.result.err
+			}
+		}
+		for n := page; n > 0 && len(pending) < gitlabPageLimit && (last == 0 || n <= last); n++ {
+			if pending[n] != nil {
+				continue
+			}
+			child, cancel := context.WithCancel(requestCtx)
+			pending[n] = &gitlabRequest{cancel: cancel}
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				defer cancel()
+				projects, resp, err := fetch(child, n)
+				results <- gitlabPage{n, projects, resp, err}
+			}()
+		}
+
+		req := pending[page]
+		if req == nil || req.result == nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case result := <-results:
+				pending[result.number].result = &result
+				continue
+			}
+		}
+
+		delete(pending, page)
+		next, total, err := req.result.pagination(last)
+		if err != nil {
+			return err
+		}
+		// Offset pages can skip or repeat projects even when the page count
+		// stays constant. Compare only confirmed pages, ignoring absent totals.
+		r := req.result.response
+		if r.TotalItems != 0 || (r.Response != nil && r.Header.Get("X-Total") != "") {
+			if itemCount >= 0 && itemCount != r.TotalItems {
+				return fmt.Errorf("GitLab project count changed from %d to %d on page %d", itemCount, r.TotalItems, page)
+			}
+			itemCount = r.TotalItems
+		}
+		if next == 0 {
+			stop()
+		}
+		for _, project := range req.result.projects {
+			if project.RepositoryAccessLevel == "disabled" {
+				continue
+			}
+			repo := RemoteRepo{
+				RepoName:      MustParseRepoName(project.WebURL),
+				CloneUrl:      project.HTTPURLToRepo,
+				IsArchived:    project.Archived,
+				DefaultBranch: project.DefaultBranch,
+			}
+			select {
+			case repos <- repo:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		page, last = next, total
+	}
+	return ctx.Err()
+}
