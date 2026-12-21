@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -72,6 +73,49 @@ func (g *requestGate) enter(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+type streamingProvider struct {
+	workspaceProvider
+	started <-chan struct{}
+}
+
+func (p *streamingProvider) listRepos(ctx context.Context, org string, archive bool, repos chan remoteRepo) error {
+	if err := p.workspaceProvider.listRepos(ctx, org, archive, repos); err != nil {
+		return err
+	}
+	// Discovery cannot finish until both repositories are being processed.
+	select {
+	case <-p.started:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestSyncStreamsBeforeDiscoveryFinishes(t *testing.T) {
+	t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gate := requestGate{limit: 2, ready: make(chan struct{})}
+	p := &streamingProvider{started: gate.ready}
+	p.prefix = "git.example.org/"
+	p.repos = []remoteRepo{testRemoteRepo("first"), testRemoteRepo("second")}
+	useProvider(t, p)
+	logger := newProgressLogger("quiet")
+	logger.writerFor = func(string) io.Writer {
+		defer gate.active.Add(-1)
+		if err := gate.enter(ctx); err != nil {
+			t.Error(err)
+		}
+		return io.Discard
+	}
+	if err := doSync(ctx, "git.example.org/team", false, false, false, false, logger); err != nil {
+		t.Fatal(err)
+	}
+	if logger.stats != (syncStats{total: 2, skipped: 2}) {
+		t.Fatalf("sync returned before workers completed: %+v", logger.stats)
 	}
 }
 

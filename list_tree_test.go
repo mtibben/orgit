@@ -52,6 +52,19 @@ func TestListTree(t *testing.T) {
 	}
 }
 
+func TestListTreeRepeatedGroupNames(t *testing.T) {
+	entries := []listEntry{{dir: "a/team/api"}, {dir: "b/team/cli"}, {dir: "b/team/web"}}
+	var out strings.Builder
+	opts := listOptions{tree: true, fullPath: true}
+	if err := opts.writeTree("work", entries, &out); err != nil {
+		t.Fatal(err)
+	}
+	const want = "work\n├── a\n│   └── team\n│       └── api\n└── b\n    └── team\n        ├── cli\n        └── web\n"
+	if got := out.String(); got != want {
+		t.Errorf("got:\n%swant:\n%s", got, want)
+	}
+}
+
 func TestListTreeStatusAndDirty(t *testing.T) {
 	w := gitWorkspace(t)
 	for _, dir := range []string{"org/clean/only", "org/mixed/api", "org/mixed/cli", "other/lib", ".archive/org/old"} {

@@ -72,70 +72,115 @@ func (p gitlabPage) pagination(last int) (int, int, error) {
 	return next, last, nil
 }
 
-func listGitlabProjects(ctx context.Context, repos chan<- remoteRepo, fetch fetchGitlabPage) error {
-	requestCtx, stop := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	defer func() {
-		stop()
-		workers.Wait()
-	}()
+// Only the reader owns the window. Completed pages and cancelled requests
+// still occupy a slot until consumed, so a stalled page bounds read-ahead.
+type gitlabPageWindow struct {
+	pending map[int]*gitlabRequest
+	results chan gitlabPage
+	workers sync.WaitGroup
+	fetch   fetchGitlabPage
+}
 
-	// Only the reader owns the window. Completed pages and cancelled requests
-	// still occupy a slot until consumed, so a stalled page bounds read-ahead.
-	pending := make(map[int]*gitlabRequest)
-	results := make(chan gitlabPage, gitlabPageLimit)
-	itemCount := -1
-	for page, last := 1, 0; page != 0; {
+func (w *gitlabPageWindow) reconcile(page, last int) error {
+	for n, req := range w.pending {
+		if n < page || (last != 0 && n > last) {
+			req.cancel()
+			if req.result != nil {
+				delete(w.pending, n)
+			}
+			continue
+		}
+		// A speculative error matters only once the page is required.
+		if req.result != nil && req.result.err != nil && (n == page || last != 0) {
+			return req.result.err
+		}
+	}
+	return nil
+}
+
+func (w *gitlabPageWindow) fill(ctx context.Context, page, last int) {
+	for n := page; n > 0 && len(w.pending) < gitlabPageLimit && (last == 0 || n <= last); n++ {
+		if w.pending[n] != nil {
+			continue
+		}
+		child, cancel := context.WithCancel(ctx)
+		w.pending[n] = &gitlabRequest{cancel: cancel}
+		w.workers.Add(1)
+		go func() {
+			defer w.workers.Done()
+			defer cancel()
+			projects, resp, err := w.fetch(child, n)
+			w.results <- gitlabPage{n, projects, resp, err}
+		}()
+	}
+}
+
+func (w *gitlabPageWindow) read(ctx context.Context, page, last int) (*gitlabPage, error) {
+	for {
 		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := w.reconcile(page, last); err != nil {
+			return nil, err
+		}
+		w.fill(ctx, page, last)
+		if req := w.pending[page]; req != nil && req.result != nil {
+			delete(w.pending, page)
+			return req.result, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case result := <-w.results:
+			w.pending[result.number].result = &result
+		}
+	}
+}
+
+func (p *gitlabPage) send(ctx context.Context, repos chan<- remoteRepo) error {
+	for _, project := range p.projects {
+		if project != nil && project.RepositoryAccessLevel == "disabled" {
+			continue
+		}
+		repo, err := gitlabRemoteRepo(project)
+		if err != nil {
 			return err
 		}
-		for n, req := range pending {
-			if n < page || (last != 0 && n > last) {
-				req.cancel()
-				if req.result != nil {
-					delete(pending, n)
-				}
-				continue
-			}
-			// A speculative error matters only once the page is required.
-			if req.result != nil && req.result.err != nil && (n == page || last != 0) {
-				return req.result.err
-			}
+		select {
+		case repos <- repo:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		for n := page; n > 0 && len(pending) < gitlabPageLimit && (last == 0 || n <= last); n++ {
-			if pending[n] != nil {
-				continue
-			}
-			child, cancel := context.WithCancel(requestCtx)
-			pending[n] = &gitlabRequest{cancel: cancel}
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				defer cancel()
-				projects, resp, err := fetch(child, n)
-				results <- gitlabPage{n, projects, resp, err}
-			}()
-		}
+	}
+	return nil
+}
 
-		req := pending[page]
-		if req == nil || req.result == nil {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case result := <-results:
-				pending[result.number].result = &result
-				continue
-			}
-		}
+func listGitlabProjects(ctx context.Context, repos chan<- remoteRepo, fetch fetchGitlabPage) error {
+	requestCtx, stop := context.WithCancel(ctx)
+	window := gitlabPageWindow{
+		pending: make(map[int]*gitlabRequest),
+		results: make(chan gitlabPage, gitlabPageLimit),
+		fetch:   fetch,
+	}
+	defer func() {
+		stop()
+		window.workers.Wait()
+	}()
 
-		delete(pending, page)
-		next, total, err := req.result.pagination(last)
+	itemCount := -1
+	for page, last := 1, 0; page != 0; {
+		result, err := window.read(requestCtx, page, last)
+		if err != nil {
+			return err
+		}
+		next, total, err := result.pagination(last)
 		if err != nil {
 			return err
 		}
 		// Offset pages can skip or repeat projects even when the page count
 		// stays constant. Compare only confirmed pages, ignoring absent totals.
-		r := req.result.response
+		r := result.response
 		if r.TotalItems != 0 || (r.Response != nil && r.Header.Get("X-Total") != "") {
 			if itemCount >= 0 && itemCount != r.TotalItems {
 				return fmt.Errorf("GitLab project count changed from %d to %d on page %d", itemCount, r.TotalItems, page)
@@ -145,19 +190,8 @@ func listGitlabProjects(ctx context.Context, repos chan<- remoteRepo, fetch fetc
 		if next == 0 {
 			stop()
 		}
-		for _, project := range req.result.projects {
-			if project != nil && project.RepositoryAccessLevel == "disabled" {
-				continue
-			}
-			repo, err := gitlabRemoteRepo(project)
-			if err != nil {
-				return err
-			}
-			select {
-			case repos <- repo:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		if err := result.send(ctx, repos); err != nil {
+			return err
 		}
 		page, last = next, total
 	}

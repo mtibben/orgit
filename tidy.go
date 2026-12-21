@@ -74,86 +74,12 @@ func planTidy(ctx context.Context, group repoName, repos []syncTarget, provider 
 		return plan, err
 	}
 
-	// Search even apparently obsolete subgroups for nested repositories.
-	// Delay deciding which directories can move until every lookup succeeds.
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	workers := pool.New().WithMaxGoroutines(tidyLookupLimit)
-	var lookups []*tidyLookup
-	var candidates []string
-	err := fs.WalkDir(workspace, root, func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if entry.Type()&fs.ModeSymlink != 0 {
-			if keep.roots[name] || keep.parents[name] {
-				return fmt.Errorf("refusing to sync through symlink %q", name)
-			}
-			keep.protect(name)
-			return nil
-		}
-		if !entry.IsDir() {
-			if ignored.files.MatchesPath(name) {
-				keep.protect(name)
-			} else if name != root {
-				candidates = append(candidates, name)
-			}
-			return nil
-		}
-		if keep.roots[name] || ignored.dirs.MatchesPath(name) || slices.Contains(ignoreDirs, entry.Name()) {
-			keep.protect(name)
-			return fs.SkipDir
-		}
-
-		dir := filepath.Join(getWorkspaceDir(), name)
-		info, err := os.Lstat(filepath.Join(dir, ".git"))
-		if errors.Is(err, fs.ErrNotExist) {
-			if name != root {
-				candidates = append(candidates, name)
-			}
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if name == root || keep.parents[name] {
-			return fmt.Errorf("cannot tidy inside an existing repository at %q", name)
-		}
-		if !info.IsDir() {
-			// A linked worktree has a .git file. Moving it would break its links.
-			keep.protect(name)
-			return fs.SkipDir
-		}
-
-		// Keep the candidate in walk order, including when it is missing.
-		// Only the walk and the ordered pass below mutate the plan.
-		candidates = append(candidates, name)
-		lookup := &tidyLookup{name: name}
-		lookups = append(lookups, lookup)
-		workers.Go(func() {
-			if ctx.Err() != nil {
-				return
-			}
-			lookup.target, lookup.err = lookupMove(ctx, provider, name)
-			if err := lookup.err; err != nil && !errors.Is(err, errRepoNotFound) &&
-				!errors.Is(err, errRepoVisibilityUnknown) && !errors.Is(err, errInvalidRepoPath) {
-				cancel(err)
-			}
-		})
-		return fs.SkipDir
-	})
-	if err != nil {
-		cancel(err)
-	}
-	workers.Wait()
-	if err := context.Cause(ctx); err != nil {
-		return tidyPlan{}, fmt.Errorf("couldn't inspect %q: %w", root, err)
+	scan := tidyScan{root: root, keep: keep, ignored: ignored}
+	if err := scan.walk(ctx, workspace, provider); err != nil {
+		return plan, fmt.Errorf("couldn't inspect %q: %w", root, err)
 	}
 
-	for _, lookup := range lookups {
+	for _, lookup := range scan.lookups {
 		name, target := lookup.name, lookup.target
 		if errors.Is(lookup.err, errRepoVisibilityUnknown) {
 			logger.info(fmt.Sprintf("Keeping %q: %v", name, errRepoVisibilityUnknown))
@@ -177,7 +103,7 @@ func planTidy(ctx context.Context, group repoName, repos []syncTarget, provider 
 
 	// WalkDir visits parents first. Move an obsolete subtree only once.
 	var last string
-	for _, name := range candidates {
+	for _, name := range scan.candidates {
 		if keep.parents[name] || keep.contains(name) || strings.HasPrefix(name, last+"/") {
 			continue
 		}
@@ -185,6 +111,97 @@ func planTidy(ctx context.Context, group repoName, repos []syncTarget, provider 
 		last = name
 	}
 	return plan, plan.validate(ctx)
+}
+
+// Keep candidates and lookup results in walk order. Only the walker writes
+// the slices, and each worker fills one result before planning begins.
+type tidyScan struct {
+	root       string
+	keep       tidyPaths
+	ignored    ignorePatterns
+	candidates []string
+	lookups    []*tidyLookup
+}
+
+func (scan *tidyScan) walk(ctx context.Context, workspace fs.FS, provider repoProvider) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	workers := pool.New().WithMaxGoroutines(tidyLookupLimit)
+	schedule := func(name string) {
+		lookup := &tidyLookup{name: name}
+		scan.lookups = append(scan.lookups, lookup)
+		workers.Go(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			lookup.target, lookup.err = lookupMove(ctx, provider, lookup.name)
+			if err := lookup.err; err != nil && !errors.Is(err, errRepoNotFound) &&
+				!errors.Is(err, errRepoVisibilityUnknown) && !errors.Is(err, errInvalidRepoPath) {
+				cancel(err)
+			}
+		})
+	}
+	err := fs.WalkDir(workspace, scan.root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return scan.visit(name, entry, schedule)
+	})
+	if err != nil {
+		cancel(err)
+	}
+	workers.Wait()
+	return context.Cause(ctx)
+}
+
+// Search even apparently obsolete subgroups for nested repositories.
+// Delay deciding which directories can move until every lookup succeeds.
+func (scan *tidyScan) visit(name string, entry fs.DirEntry, schedule func(string)) error {
+	if entry.Type()&fs.ModeSymlink != 0 {
+		if scan.keep.roots[name] || scan.keep.parents[name] {
+			return fmt.Errorf("refusing to sync through symlink %q", name)
+		}
+		scan.keep.protect(name)
+		return nil
+	}
+	if !entry.IsDir() {
+		if scan.ignored.files.MatchesPath(name) {
+			scan.keep.protect(name)
+		} else if name != scan.root {
+			scan.candidates = append(scan.candidates, name)
+		}
+		return nil
+	}
+	if scan.keep.roots[name] || scan.ignored.dirs.MatchesPath(name) || slices.Contains(ignoreDirs, entry.Name()) {
+		scan.keep.protect(name)
+		return fs.SkipDir
+	}
+
+	info, err := os.Lstat(filepath.Join(getWorkspaceDir(), name, ".git"))
+	if errors.Is(err, fs.ErrNotExist) {
+		if name != scan.root {
+			scan.candidates = append(scan.candidates, name)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if name == scan.root || scan.keep.parents[name] {
+		return fmt.Errorf("cannot tidy inside an existing repository at %q", name)
+	}
+	if !info.IsDir() {
+		// A linked worktree has a .git file. Moving it would break its links.
+		scan.keep.protect(name)
+		return fs.SkipDir
+	}
+
+	scan.candidates = append(scan.candidates, name)
+	schedule(name)
+	return fs.SkipDir
 }
 
 // Linked worktrees point back to the main checkout's .git/worktrees

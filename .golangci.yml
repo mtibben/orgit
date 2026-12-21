@@ -5,15 +5,22 @@ linters:
     - bodyclose
     - contextcheck
     - errorlint
+    - gocognit
     - nilerr
     - nilnesserr
     - nolintlint
   settings:
     errcheck:
       check-blank: true
+    gocognit:
+      min-complexity: 30
     nolintlint:
       require-explanation: true
       require-specific: true
+  exclusions:
+    rules:
+      - path: '_test\.go$'
+        linters: [gocognit]
 formatters:
   enable:
     - goimports

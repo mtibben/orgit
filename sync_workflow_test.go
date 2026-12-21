@@ -375,6 +375,25 @@ func TestSyncTidy(t *testing.T) {
 	checkFile(t, filepath.Join(trash, "extra/file"), "extra file")
 }
 
+func TestTidyProtectsEarlierRenameDestination(t *testing.T) {
+	w := t.TempDir()
+	t.Setenv("ORGIT_WORKSPACE", w)
+	team := filepath.Join(w, "git.example.org/team")
+	// The walk sees this entire subtree before it discovers the rename.
+	writeFile(t, filepath.Join(team, "a/obsolete/.git/HEAD"), "obsolete")
+	writeFile(t, filepath.Join(team, "z/old/.git/HEAD"), "local")
+	p := useWorkspaceProvider(t, testRemoteRepo("current"))
+	p.renamed = map[string]remoteRepo{"team/z/old": testRemoteRepo("a/new")}
+	logger := newProgressLogger("quiet")
+	if err := doSync(context.Background(), "git.example.org/team", false, false, false, true, logger); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, filepath.Join(team, "a/new/.git/HEAD"), "local")
+	checkAbsent(t, filepath.Join(team, "z/old"))
+	checkAbsent(t, filepath.Join(team, "a/obsolete"))
+	checkFile(t, filepath.Join(w, trashDir, "git.example.org/team/a/obsolete/.git/HEAD"), "obsolete")
+}
+
 func TestTidyGitHubLookups(t *testing.T) {
 	w := gitWorkspace(t)
 	localRemote(t, "https://github.com/team/current.git")
