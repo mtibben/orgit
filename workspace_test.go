@@ -22,11 +22,11 @@ func getLocalDir(repo *url.URL) string {
 	return checkoutDir(os.Getenv("ORGIT_WORKSPACE"), repo)
 }
 
-func testSyncWorkspace(t testing.TB) syncWorkspace {
-	t.Helper()
+func testSyncWorkspace(tb testing.TB) syncWorkspace {
+	tb.Helper()
 	ws, err := prepareSyncWorkspace(newProgressLogger("quiet"))
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return ws
 }

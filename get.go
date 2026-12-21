@@ -104,7 +104,9 @@ Arguments:
 				dir := checkoutDir(root, gitUrl)
 
 				getCmdContext := &getCmdContext{
-					gitCommand:  newGitCommand,
+					gitCommand: func(dir string, args ...string) *exec.Cmd {
+						return newGitCommand(cmd.Context(), dir, args...)
+					},
 					stdout:      os.Stdout,
 					stderr:      os.Stderr,
 					cmdEchoFunc: func(args []string, dir string) { color.Cyan(" + %s", gitCommandLine(args)) },

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -79,10 +78,8 @@ func TestRepoStatusConflict(t *testing.T) {
 	git(t, dir, "checkout", "main")
 	writeFile(t, filepath.Join(dir, "file"), "main\n")
 	git(t, dir, "commit", "-am", "main")
-	merge := exec.Command("git", "merge", "topic")
-	merge.Dir = dir
-	if err := merge.Run(); err == nil {
-		t.Fatal("expected a merge conflict")
+	if out, err := runFixtureGit(t, dir, "merge", "topic"); !gitExitedWith(err, 1) {
+		t.Fatalf("expected a merge conflict, got %v\n%s", err, out)
 	}
 	got, err := readRepoStatus(context.Background(), dir, true)
 	if err != nil || got != (repoStatus{branch: "main", conflicted: 1}) || !got.dirty() {

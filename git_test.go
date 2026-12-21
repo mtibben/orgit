@@ -36,11 +36,22 @@ func gitWorkspace(t *testing.T) string {
 	return workspace
 }
 
+func runFixtureGit(t *testing.T, dir string, args ...string) ([]byte, error) {
+	t.Helper()
+	ctx := context.Background()
+	if deadline, ok := t.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	return cmd.CombinedOutput()
+}
+
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
+	out, err := runFixtureGit(t, dir, args...)
 	if err != nil {
 		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
 	}
@@ -83,10 +94,14 @@ func localRemote(t *testing.T, cloneURL string) string {
 	return dir
 }
 
+func testGitCommand(dir string, args ...string) *exec.Cmd {
+	return newGitCommand(context.Background(), dir, args...)
+}
+
 func testGetContext(dir string) getCmdContext {
 	return getCmdContext{
 		workingDir: dir,
-		gitCommand: newGitCommand,
+		gitCommand: testGitCommand,
 		stdout:     io.Discard,
 		stderr:     io.Discard,
 	}
@@ -109,7 +124,7 @@ func TestDefaultBranchDiscovery(t *testing.T) {
 	dir := getLocalDir(repo)
 	// Trace only orgit's Git commands, keeping the fixture checks independent.
 	c := getCmdContext{workingDir: dir, gitCommand: func(dir string, args ...string) *exec.Cmd {
-		cmd := newGitCommand(dir, args...)
+		cmd := testGitCommand(dir, args...)
 		cmd.Env = append(cmd.Environ(), "GIT_TRACE=1")
 		return cmd
 	}}
@@ -164,7 +179,7 @@ func TestDefaultBranchEmptyRepository(t *testing.T) {
 	dir := gitWorkspace(t)
 	git(t, dir, "init", "-b", "trunk")
 	t.Setenv("GIT_TRACE", "1")
-	c := getCmdContext{workingDir: dir, gitCommand: newGitCommand}
+	c := getCmdContext{workingDir: dir, gitCommand: testGitCommand}
 	if _, err := c.getDefaultBranchName(); !errors.Is(err, errNoCommits) {
 		t.Fatalf("expected no commits, got %v", err)
 	}
@@ -182,7 +197,7 @@ func TestUpdateUnbornBranchWithoutDiagnostics(t *testing.T) {
 	c := testGetContext(getLocalDir(repo))
 	// Git's human-readable diagnostics may be translated or unavailable.
 	c.gitCommand = func(dir string, args ...string) *exec.Cmd {
-		cmd := newGitCommand(dir, args...)
+		cmd := testGitCommand(dir, args...)
 		cmd.Stderr = io.Discard
 		return cmd
 	}
@@ -204,9 +219,9 @@ func TestUpdateUnresolvedHeadWithExistingBranch(t *testing.T) {
 	c := testGetContext(getLocalDir(repo))
 	c.gitCommand = func(dir string, args ...string) *exec.Cmd {
 		if args[0] == "rev-parse" {
-			return newGitCommand(dir, "rev-parse", "--verify", "--quiet", "refs/heads/missing")
+			return testGitCommand(dir, "rev-parse", "--verify", "--quiet", "refs/heads/missing")
 		}
-		return newGitCommand(dir, args...)
+		return testGitCommand(dir, args...)
 	}
 	// An unresolved HEAD alone doesn't prove the branch is unborn.
 	var exitErr *exec.ExitError
@@ -244,12 +259,12 @@ func TestUpdateStopsOnHeadInspectionFailure(t *testing.T) {
 					checkedOut = true
 				}
 				if checkedOut == tc.afterCheckout && args[0] == "rev-parse" {
-					return newGitCommand(dir, "rev-parse", "--verify", "refs/heads/missing")
+					return testGitCommand(dir, "rev-parse", "--verify", "refs/heads/missing")
 				}
 				if args[0] == "merge" || args[0] == "ls-remote" {
 					t.Errorf("unexpected command after failed HEAD check: %v", args)
 				}
-				return newGitCommand(dir, args...)
+				return testGitCommand(dir, args...)
 			}
 			err := c.doGet(repo, tc.ref, true)
 			var exitErr *exec.ExitError
@@ -392,7 +407,7 @@ func TestGitCheckoutWithoutShell(t *testing.T) {
 		name    string
 		command func(dir string, args ...string) *exec.Cmd
 	}{
-		{"get", newGitCommand},
+		{"get", testGitCommand},
 		{"json", func(dir string, args ...string) *exec.Cmd { return nonInteractiveGitCommand(ctx, dir, args...) }},
 		{"sync", func(dir string, args ...string) *exec.Cmd { return syncGitCommand(ctx, dir, args...) }},
 	} {

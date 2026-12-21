@@ -75,6 +75,22 @@ func TestCommandUsageErrors(t *testing.T) {
 	}
 }
 
+func TestCancelledGetDoesNotClone(t *testing.T) {
+	gitWorkspace(t)
+	project := testRemoteRepo("project")
+	localRemote(t, project.cloneURL)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	root := newRootCommand([]string{"get", project.cloneURL})
+	var stderr bytes.Buffer
+	root.SetErr(&stderr)
+	err := root.ExecuteContext(ctx)
+	if !errors.Is(err, context.Canceled) || exitCode(err) != 130 {
+		t.Errorf("expected cancellation, got %v, stderr %q", err, stderr.String())
+	}
+	checkAbsent(t, project.name.localPathAbsolute())
+}
+
 func TestJSONCancelledSyncReturnsAfterCleanup(t *testing.T) {
 	defer func(level string) { logLevelFlag = level }(logLevelFlag)
 	t.Setenv("ORGIT_WORKSPACE", t.TempDir())

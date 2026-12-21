@@ -243,7 +243,7 @@ func (p *lookupProvider) getRepo(ctx context.Context, path string) (remoteRepo, 
 func TestTidyConcurrentLookups(t *testing.T) {
 	t.Setenv("ORGIT_WORKSPACE", t.TempDir())
 	var want []workspaceMove
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		old, newName := testRemoteRepo(fmt.Sprintf("old-%02d", i)), testRemoteRepo(fmt.Sprintf("new-%02d", i))
 		if err := os.MkdirAll(filepath.Join(old.name.localPathAbsolute(), ".git"), 0755); err != nil {
 			t.Fatal(err)

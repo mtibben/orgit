@@ -48,6 +48,7 @@ func TestSyncInterruptDuringDiscovery(t *testing.T) {
 }
 
 func interruptSync(t *testing.T, mode string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSyncInterruptDuringDiscovery$")
