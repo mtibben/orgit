@@ -23,6 +23,7 @@ func BenchmarkGitlabDiscovery(b *testing.B) {
 }
 
 func benchmarkGitlabPages(b *testing.B, knownTotal bool) {
+	b.Helper()
 	const pages = 16
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		page, err := strconv.Atoi(r.URL.Query().Get("page"))
@@ -67,7 +68,7 @@ func (delayedProvider) getRepo(context.Context, string) (remoteRepo, error) {
 func BenchmarkTidyLookups(b *testing.B) {
 	b.Setenv("ORGIT_WORKSPACE", b.TempDir())
 	group := mustParseRepoName("git.example.org/team")
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		dir := filepath.Join(group.localPathAbsolute(), fmt.Sprintf("old-%02d", i), ".git")
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			b.Fatal(err)

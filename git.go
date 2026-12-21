@@ -10,16 +10,15 @@ import (
 	"strings"
 )
 
-func newGitCommand(dir string, args ...string) *exec.Cmd {
-	cmd := exec.Command("git", args...)
+func newGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	return cmd
 }
 
 func nonInteractiveGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "git", args...)
 	// Environ derives PWD from Dir for Git and its hooks on Unix.
-	cmd.Dir = dir
+	cmd := newGitCommand(ctx, dir, args...)
 	cmd.Env = append(cmd.Environ(), "GIT_TERMINAL_PROMPT=0")
 	return cmd
 }

@@ -27,9 +27,9 @@ func TestReleaseSubmodulesStopOnFailure(t *testing.T) {
 				}
 				if slices.Contains(args, stage) {
 					failed = true
-					return newGitCommand(dir, "rev-parse", "--verify", "--quiet", "refs/heads/missing")
+					return testGitCommand(dir, "rev-parse", "--verify", "--quiet", "refs/heads/missing")
 				}
-				return newGitCommand(dir, args...)
+				return testGitCommand(dir, args...)
 			}
 			if err := c.updateReleaseSubmodules(); !failed || !gitExitedWith(err, 1) {
 				t.Fatalf("expected Git error from %s, got %v", stage, err)
@@ -276,7 +276,7 @@ func TestLatestOnlyResolvesExplicitGetRequests(t *testing.T) {
 		if args[0] == "ls-remote" || args[0] == "for-each-ref" {
 			t.Fatalf("unexpected tag discovery: %v", args)
 		}
-		return newGitCommand(dir, args...)
+		return testGitCommand(dir, args...)
 	}
 	if err := c.doGet(repo, "", false); err != nil {
 		t.Fatal(err)

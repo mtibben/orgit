@@ -5,11 +5,20 @@ linters:
     - bodyclose
     - contextcheck
     - dupl
+    - durationcheck
     - errorlint
+    - fatcontext
     - gocognit
+    - gocritic
+    - makezero
+    - modernize
+    - musttag
     - nilerr
     - nilnesserr
+    - noctx
     - nolintlint
+    - thelper
+    - wastedassign
   settings:
     errcheck:
       check-blank: true

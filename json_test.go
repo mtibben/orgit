@@ -16,11 +16,11 @@ import (
 // Decode the wire format separately so missing keys (including zero values),
 // unexpected fields and terminal output fail the contract tests.
 type commandOutput struct {
-	Status       string
-	Summary      map[string]int
-	Repositories []map[string]any
-	Moves        []jsonMove
-	Errors       []jsonError
+	Status       string           `json:"status"`
+	Summary      map[string]int   `json:"summary"`
+	Repositories []map[string]any `json:"repositories"`
+	Moves        []jsonMove       `json:"moves"`
+	Errors       []jsonError      `json:"errors"`
 }
 
 func decodeOutput(t *testing.T, data []byte) commandOutput {

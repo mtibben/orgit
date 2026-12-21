@@ -170,7 +170,7 @@ func TestListTreePartialFailureAndCancellation(t *testing.T) {
 func TestListTreeStatusAcrossWorkerBatches(t *testing.T) {
 	w := gitWorkspace(t)
 	const count = 20
-	for i := 0; i < count; i++ {
+	for i := range count {
 		git(t, w, "init", "-b", "main", filepath.Join(w, fmt.Sprintf("team/project-%02d", i)))
 	}
 	trace := filepath.Join(t.TempDir(), "trace")
