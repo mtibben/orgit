@@ -146,14 +146,12 @@ func listGitlabProjects(ctx context.Context, repos chan<- remoteRepo, fetch fetc
 			stop()
 		}
 		for _, project := range req.result.projects {
-			if project.RepositoryAccessLevel == "disabled" {
+			if project != nil && project.RepositoryAccessLevel == "disabled" {
 				continue
 			}
-			repo := remoteRepo{
-				name:          mustParseRepoName(project.WebURL),
-				cloneURL:      project.HTTPURLToRepo,
-				isArchived:    project.Archived,
-				defaultBranch: project.DefaultBranch,
+			repo, err := gitlabRemoteRepo(project)
+			if err != nil {
+				return err
 			}
 			select {
 			case repos <- repo:

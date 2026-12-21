@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -46,6 +47,19 @@ func TestLatestRelease(t *testing.T) {
 
 func latestContext(dir string) getCmdContext {
 	return getCmdContext{workingDir: dir, shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stdout: io.Discard, stderr: io.Discard}
+}
+
+func TestLatestOutputFailureBeforeClone(t *testing.T) {
+	gitWorkspace(t)
+	repo := mustParseGitRepo("https://git.example.org/team/project.git")
+	remote := localRemote(t, repo.String())
+	git(t, remote, "tag", "v1.0.0")
+	c := latestContext(getLocalDir(repo))
+	c.stdout = brokenOutput{}
+	if err := c.doGet(repo, "latest", false); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected output failure, got %v", err)
+	}
+	checkAbsent(t, c.workingDir)
 }
 
 func TestGetLatestCloneAndUpdate(t *testing.T) {

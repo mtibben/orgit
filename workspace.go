@@ -9,12 +9,24 @@ import (
 	ignore "github.com/sabhiram/go-gitignore"
 )
 
-func fileExists(path string) bool {
+// Only a missing path is safe to treat as absent. Callers must stop on
+// permission errors, symlink loops and other failures to inspect a checkout.
+func statPath(path string) (os.FileInfo, error) {
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
-		return false
+		return nil, nil
 	}
-	return !info.IsDir()
+	return info, err
+}
+
+func fileExists(path string) (bool, error) {
+	info, err := statPath(path)
+	return info != nil && !info.IsDir(), err
+}
+
+func dirExists(path string) (bool, error) {
+	info, err := statPath(path)
+	return info != nil && info.IsDir(), err
 }
 
 type ignorePatterns struct {
@@ -53,16 +65,4 @@ func getLocalDir(gitUrl *url.URL) string {
 	localDir = strings.TrimSuffix(localDir, ".git")
 
 	return localDir
-}
-
-func dirExists(dir string) bool {
-	info, err := os.Stat(dir)
-	if os.IsNotExist(err) {
-		return false
-	}
-	return info.IsDir()
-}
-
-func isGitRepo(dir string) bool {
-	return dirExists(filepath.Join(dir, ".git"))
 }

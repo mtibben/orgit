@@ -44,11 +44,3 @@ func parseRepoName(rawName string) (repoName, error) {
 	}
 	return parseNamespace(rawName)
 }
-
-func mustParseRepoName(rawName string) repoName {
-	r, err := parseRepoName(rawName)
-	if err != nil {
-		panic(err)
-	}
-	return r
-}

@@ -193,8 +193,8 @@ func TestGitlabRateLimitAfterEagerRequests(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	limiter.observe(nil, apiResponse(404, "{}"))
-	resp := apiResponse(200, "[]")
+	limiter.observe(nil, &http.Response{StatusCode: http.StatusNotFound})
+	resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
 	resp.Header.Set("RateLimit-Limit", "60")
 	limiter.observe(nil, resp)
 	if limiter.limit == nil || limiter.limit.TokensAt(time.Time{}) > -1 {
@@ -221,9 +221,12 @@ func TestGitlabNextPageMetadata(t *testing.T) {
 		{"repeated page", "1", "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := apiResponse(200, "[]")
+			resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
 			resp.Header.Set("X-Next-Page", tc.header)
-			n, _ := strconv.Atoi(tc.header)
+			n, err := strconv.Atoi(tc.header)
+			if err != nil {
+				n = 0 // The SDK leaves NextPage unset for malformed headers.
+			}
 			p := gitlabPage{number: 1, response: &gitlab.Response{Response: resp, NextPage: n, NextLink: tc.link}}
 			next, _, err := p.pagination(0)
 			if next != tc.want || (err != nil) != (tc.want == 0) {

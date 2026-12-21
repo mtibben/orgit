@@ -108,7 +108,9 @@ func (c *getCmdContext) getLatest(repo *url.URL, existing bool) error {
 		c.result.ResolvedRef = tag.name
 	}
 	if c.stdout != nil {
-		fmt.Fprintf(c.stdout, "Resolved @latest to %s\n", tag.name)
+		if _, err := fmt.Fprintf(c.stdout, "Resolved @latest to %s\n", tag.name); err != nil {
+			return err
+		}
 	}
 	if !existing {
 		return c.cloneRelease(repo, tag)
@@ -132,7 +134,7 @@ func (c *getCmdContext) getLatest(repo *url.URL, existing bool) error {
 
 // A plain get skips existing clones. Publish the checkout only once the
 // advertised release and all its submodules are ready.
-func (c *getCmdContext) cloneRelease(repo *url.URL, tag releaseTag) error {
+func (c *getCmdContext) cloneRelease(repo *url.URL, tag releaseTag) (err error) {
 	parent := filepath.Dir(c.workingDir)
 	if err := os.MkdirAll(parent, 0755); err != nil {
 		return err
@@ -141,7 +143,11 @@ func (c *getCmdContext) cloneRelease(repo *url.URL, tag releaseTag) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmp)
+	defer func() {
+		if cleanupErr := os.RemoveAll(tmp); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+	}()
 
 	clone := *c
 	clone.workingDir = filepath.Join(tmp, filepath.Base(c.workingDir))
@@ -182,8 +188,9 @@ func (c *getCmdContext) checkoutRelease(tag releaseTag, stashChanges bool) error
 }
 
 func (c *getCmdContext) updateReleaseSubmodules() error {
-	if !fileExists(filepath.Join(c.workingDir, ".gitmodules")) {
-		return nil
+	hasModules, err := fileExists(filepath.Join(c.workingDir, ".gitmodules"))
+	if err != nil || !hasModules {
+		return err
 	}
 	// Recursive sync alone reads stale .gitmodules in nested checkouts.
 	// foreach runs the command in each parent before descending into it.

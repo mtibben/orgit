@@ -51,8 +51,10 @@ func runAuthHelper(mode string) int {
 		if err != nil {
 			return 2
 		}
-		defer f.Close()
-		fmt.Fprintln(f, "lookup")
+		_, writeErr := fmt.Fprintln(f, "lookup")
+		if err := f.Close(); err != nil || writeErr != nil {
+			return 2
+		}
 		fmt.Println("test-token")
 		return 0
 	case "gitlab":

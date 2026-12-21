@@ -216,7 +216,7 @@ func TestTidyConcurrentLookups(t *testing.T) {
 		}
 		return testRemoteRepo("new-" + strings.TrimPrefix(name, "team/old-")), nil
 	}}
-	plan, err := planTidy(ctx, mustParseRepoName("git.example.org/team"), []remoteRepo{testRemoteRepo("current")}, p, getIgnorePatterns(), newProgressLogger("quiet"))
+	plan, err := planTidy(ctx, mustParseRepoName("git.example.org/team"), []syncTarget{testSyncTarget("current")}, p, getIgnorePatterns(), newProgressLogger("quiet"))
 	if err != nil {
 		t.Fatal(err)
 	}

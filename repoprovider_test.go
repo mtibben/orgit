@@ -120,6 +120,17 @@ func apiResponse(status int, body string) *http.Response {
 	}
 }
 
+func TestInvalidProviderURLs(t *testing.T) {
+	if _, err := githubRemoteRepo(&github.Repository{CloneURL: github.String("test-secret")}); err == nil || strings.Contains(err.Error(), "test-secret") {
+		t.Fatalf("expected a safe GitHub error, got %v", err)
+	}
+	for _, project := range []*gitlab.Project{nil, {WebURL: "test-secret"}} {
+		if _, err := gitlabRemoteRepo(project); err == nil || strings.Contains(err.Error(), "test-secret") {
+			t.Fatalf("expected a safe GitLab error, got %v", err)
+		}
+	}
+}
+
 func TestGithubRepositoryDiscovery(t *testing.T) {
 	const project = `{
 		"url":"https://api.github.com/repos/team/project",

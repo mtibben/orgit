@@ -173,16 +173,20 @@ func (gh githubRepoProvider) getRepo(ctx context.Context, repoPath string) (remo
 		return remoteRepo{}, fmt.Errorf("error getting repo %s/%s: %w", owner, repo, githubAPIError(err, resp))
 	}
 
-	return githubRemoteRepo(r), nil
+	return githubRemoteRepo(r)
 }
 
-func githubRemoteRepo(repo *github.Repository) remoteRepo {
+func githubRemoteRepo(repo *github.Repository) (remoteRepo, error) {
+	name, err := parseRepoName(repo.GetCloneURL())
+	if err != nil {
+		return remoteRepo{}, errors.New("GitHub returned an invalid repository clone URL")
+	}
 	return remoteRepo{
-		name:          mustParseRepoName(repo.GetCloneURL()),
+		name:          name,
 		cloneURL:      repo.GetCloneURL(),
 		isArchived:    repo.GetArchived(),
 		defaultBranch: repo.GetDefaultBranch(),
-	}
+	}, nil
 }
 
 func (gh githubRepoProvider) listRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan remoteRepo) error {
@@ -223,8 +227,12 @@ func (gh githubRepoProvider) listReposByUser(ctx context.Context, org string, in
 				if repo.GetArchived() && !includeArchived {
 					continue
 				}
+				remote, err := githubRemoteRepo(repo)
+				if err != nil {
+					return err
+				}
 				select {
-				case remoteRepoChan <- githubRemoteRepo(repo):
+				case remoteRepoChan <- remote:
 				case <-ctx.Done():
 					return ctx.Err()
 				}
@@ -261,8 +269,12 @@ func (gh githubRepoProvider) listReposByOrg(ctx context.Context, org string, inc
 				if repo.GetArchived() && !includeArchived {
 					continue
 				}
+				remote, err := githubRemoteRepo(repo)
+				if err != nil {
+					return err
+				}
 				select {
-				case remoteRepoChan <- githubRemoteRepo(repo):
+				case remoteRepoChan <- remote:
 				case <-ctx.Done():
 					return ctx.Err()
 				}
@@ -396,8 +408,19 @@ func (gl gitlabRepoProvider) getRepo(ctx context.Context, repoPath string) (remo
 		return remoteRepo{}, fmt.Errorf("error getting project %s: %w", repoPath, gitlabAPIError(err))
 	}
 
+	return gitlabRemoteRepo(p)
+}
+
+func gitlabRemoteRepo(p *gitlab.Project) (remoteRepo, error) {
+	if p == nil {
+		return remoteRepo{}, errors.New("GitLab returned an empty project")
+	}
+	name, err := parseRepoName(p.WebURL)
+	if err != nil {
+		return remoteRepo{}, errors.New("GitLab returned an invalid project URL")
+	}
 	return remoteRepo{
-		name:          mustParseRepoName(p.WebURL),
+		name:          name,
 		cloneURL:      p.HTTPURLToRepo,
 		isArchived:    p.Archived,
 		defaultBranch: p.DefaultBranch,
