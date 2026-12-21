@@ -39,7 +39,12 @@ func decodeOutput(t *testing.T, data []byte) commandOutput {
 
 func runJSON(t *testing.T, wantError bool, args ...string) commandOutput {
 	t.Helper()
-	root := newRootCommand(args)
+	return runJSONWithProviders(t, newRepoProviders(), wantError, args...)
+}
+
+func runJSONWithProviders(t *testing.T, providers repoProviders, wantError bool, args ...string) commandOutput {
+	t.Helper()
+	root := newRootCommandWithProviders(args, providers)
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
@@ -243,8 +248,7 @@ func TestJSONGetDefaultAndUpdate(t *testing.T) {
 }
 
 func TestJSONSyncSetupFailure(t *testing.T) {
-	useWorkspaceProvider(t)
-	got := runJSON(t, true, "sync", "unknown.invalid/test-secret", "--json")
+	got := runJSONWithProviders(t, nil, true, "sync", "unknown.invalid/test-secret", "--json")
 	if got.Status != "incomplete" || got.Errors[0].Code != "sync_failed" || got.Summary["total"] != 0 || len(got.Repositories) != 0 {
 		t.Fatal(got)
 	}
@@ -256,9 +260,9 @@ func TestJSONSyncTidyAfterFailure(t *testing.T) {
 	git(t, w, "init", old.name.localPathAbsolute())
 	const loose = "git.example.org/team/notes"
 	writeFile(t, filepath.Join(w, loose), "keep")
-	provider := useWorkspaceProvider(t, current, testRemoteRepo("missing"))
+	provider := newWorkspaceProvider(current, testRemoteRepo("missing"))
 	provider.renamed = map[string]remoteRepo{old.name.path: current}
-	got := runJSON(t, true, "sync", "--json", "--tidy", "--no-update", "git.example.org/team")
+	got := runJSONWithProviders(t, repoProviders{provider}, true, "sync", "--json", "--tidy", "--no-update", "git.example.org/team")
 	want := []jsonMove{{"moved", old.name.String(), current.name.String()}}
 	if !reflect.DeepEqual(got.Moves, want) || got.Status != "incomplete" || got.Summary["failed"] != 1 {
 		t.Fatal(got)
@@ -272,9 +276,9 @@ func TestJSONSyncPartialResults(t *testing.T) {
 	localRemote(t, project.cloneURL)
 	archived.isArchived = true
 	writeFile(t, filepath.Join(archived.name.localPathAbsolute(), "notes"), "keep")
-	provider := useWorkspaceProvider(t, project, broken, archived)
+	provider := newWorkspaceProvider(project, broken, archived)
 	provider.listErr = errors.New("test-secret")
-	got := runJSON(t, true, "sync", "git.example.org/team", "--json", "--log-level", "debug")
+	got := runJSONWithProviders(t, repoProviders{provider}, true, "sync", "git.example.org/team", "--json", "--log-level", "debug")
 	want := []map[string]any{
 		{"path": archived.name.String(), "action": "archived"},
 		{"path": broken.name.String(), "action": "failed"},
@@ -287,7 +291,7 @@ func TestJSONSyncPartialResults(t *testing.T) {
 	}
 	checkFile(t, filepath.Join(w, archiveDir, archived.name.String(), "notes"), "keep")
 	provider.listErr = nil
-	got = runJSON(t, false, "sync", "--json", "--no-clone", "git.example.org/team")
+	got = runJSONWithProviders(t, repoProviders{provider}, false, "sync", "--json", "--no-clone", "git.example.org/team")
 	if got.Status != "complete" || got.Summary["total"] != 2 || got.Summary["updated"] != 1 || got.Summary["skipped"] != 1 {
 		t.Fatal(got)
 	}
@@ -299,16 +303,16 @@ func TestJSONSyncTidy(t *testing.T) {
 	git(t, w, "init", old.name.localPathAbsolute())
 	const loose = "git.example.org/team/file"
 	writeFile(t, filepath.Join(w, loose), "keep")
-	provider := useWorkspaceProvider(t, current)
+	provider := newWorkspaceProvider(current)
 	provider.renamed = map[string]remoteRepo{old.name.path: current}
 	provider.lookupErr = errors.New("test-secret")
 	args := []string{"sync", "--json", "--tidy", "--no-update", "git.example.org/team"}
-	got := runJSON(t, true, args...)
+	got := runJSONWithProviders(t, repoProviders{provider}, true, args...)
 	if len(got.Moves) != 0 || got.Errors[0].Code != "tidy_failed" {
 		t.Fatal(got)
 	}
 	provider.lookupErr = nil
-	got = runJSON(t, false, args...)
+	got = runJSONWithProviders(t, repoProviders{provider}, false, args...)
 	want := []jsonMove{{"moved", old.name.String(), current.name.String()}, {"trashed", loose, ".trash/" + loose}}
 	if !reflect.DeepEqual(got.Moves, want) || got.Summary["skipped"] != 1 {
 		t.Fatal(got)
@@ -323,8 +327,8 @@ func TestJSONSyncMultipleWorkerBatches(t *testing.T) {
 	for i := n - 1; i >= 0; i-- {
 		repos = append(repos, testRemoteRepo(fmt.Sprintf("%04d", i)))
 	}
-	useWorkspaceProvider(t, repos...)
-	got := runJSON(t, false, "sync", "--no-clone", "--json", "git.example.org/team")
+	provider := newWorkspaceProvider(repos...)
+	got := runJSONWithProviders(t, repoProviders{provider}, false, "sync", "--no-clone", "--json", "git.example.org/team")
 	if len(got.Repositories) != n || got.Summary["skipped"] != n || got.Summary["total"] != n {
 		t.Fatal(got)
 	}

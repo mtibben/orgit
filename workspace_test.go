@@ -78,9 +78,9 @@ func TestSyncStatErrors(t *testing.T) {
 				dir = filepath.Join(w, archiveDir, repo.name.String())
 			}
 			makeLoop(t, dir)
-			useWorkspaceProvider(t, repo)
+			provider := newWorkspaceProvider(repo)
 			logger := newProgressLogger("quiet")
-			err := doSync(context.Background(), "git.example.org/team", true, true, true, false, logger)
+			err := doSync(context.Background(), repoProviders{provider}, "git.example.org/team", true, true, true, false, logger)
 			var statErr *os.PathError
 			if !errors.As(err, &statErr) || statErr.Path != dir {
 				t.Fatalf("expected stat error for %q, got %v", dir, err)
@@ -95,9 +95,9 @@ func TestSyncStatErrors(t *testing.T) {
 	}
 }
 
-func checkWorkspaceFailure(t *testing.T, hint, code string, args ...string) {
+func checkWorkspaceFailure(t *testing.T, providers repoProviders, hint, code string, args ...string) {
 	t.Helper()
-	root := newRootCommand(args)
+	root := newRootCommandWithProviders(args, providers)
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
@@ -106,7 +106,7 @@ func checkWorkspaceFailure(t *testing.T, hint, code string, args ...string) {
 		t.Errorf("%v: error %v, stdout %q, stderr %q", args, err, stdout.String(), stderr.String())
 	}
 
-	got := runJSON(t, true, append(args, "--json")...)
+	got := runJSONWithProviders(t, providers, true, append(args, "--json")...)
 	if len(got.Repositories) != 0 || len(got.Moves) != 0 || len(got.Errors) != 1 || got.Errors[0].Code != code ||
 		got.Errors[0].Path != "" || !strings.Contains(got.Errors[0].Message, hint) {
 		t.Fatalf("%v: unexpected failure report: %+v", args, got)
@@ -120,13 +120,12 @@ func TestCommandsWithoutWorkspace(t *testing.T) {
 	t.Setenv("ORGIT_WORKSPACE", "")
 	t.Setenv("HOME", "")
 	t.Setenv("USERPROFILE", "")
-	useWorkspaceProvider(t)
 	for _, args := range [][]string{{"list"}, {"get", "git.example.org/team/project"}, {"sync", "git.example.org/team"}} {
 		t.Run(args[0], func(t *testing.T) {
-			checkWorkspaceFailure(t, "ORGIT_WORKSPACE", "workspace_unavailable", args...)
+			checkWorkspaceFailure(t, newRepoProviders(), "ORGIT_WORKSPACE", "workspace_unavailable", args...)
 		})
 	}
-	cmd := newSyncCommand()
+	cmd := newSyncCommand(newRepoProviders())
 	if paths, directive := cmd.ValidArgsFunction(cmd, nil, ""); len(paths) != 0 || directive != cobra.ShellCompDirectiveNoFileComp {
 		t.Fatalf("unexpected workspace completion: %v, %v", paths, directive)
 	}
@@ -151,7 +150,7 @@ func TestSyncUnreadableIgnoreFile(t *testing.T) {
 			t.Setenv("ORGIT_WORKSPACE", w)
 			project := testRemoteRepo("project")
 			localRemote(t, project.cloneURL)
-			useWorkspaceProvider(t, project)
+			provider := newWorkspaceProvider(project)
 			notes := filepath.Join(w, "git.example.org/team/notes")
 			writeFile(t, notes, "keep")
 			name := filepath.Join(w, ".orgitignore")
@@ -166,7 +165,7 @@ func TestSyncUnreadableIgnoreFile(t *testing.T) {
 				makeLoop(t, name)
 			}
 			for _, args := range [][]string{{"sync", "git.example.org/team"}, {"sync", "--tidy", "git.example.org/team"}} {
-				checkWorkspaceFailure(t, ".orgitignore", "ignore_read_failed", args...)
+				checkWorkspaceFailure(t, repoProviders{provider}, ".orgitignore", "ignore_read_failed", args...)
 				checkFile(t, notes, "keep")
 				checkAbsent(t, project.name.localPathAbsolute())
 				checkAbsent(t, filepath.Join(w, trashDir))

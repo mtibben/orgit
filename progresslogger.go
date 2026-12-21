@@ -21,7 +21,7 @@ type progressLogger struct {
 	printer             *syncPrinter
 	writerFor           func(localDir string) io.Writer
 	logSyncedRepo       bool
-	logExecCmd          bool
+	debug               bool
 	logRealtimeProgress bool
 	logInfo             bool
 
@@ -32,13 +32,22 @@ type progressLogger struct {
 	stateProgressLineRunning bool
 }
 
+func newSyncLogger(logLevel string, jsonOutput bool) *progressLogger {
+	if !jsonOutput {
+		return newProgressLogger(logLevel)
+	}
+	logger := newProgressLogger("quiet")
+	logger.report = newJSONReport()
+	return logger
+}
+
 func newProgressLogger(logLevel string) *progressLogger {
 	switch logLevel {
 	case "debug":
 		logger := &progressLogger{
-			printer:    newSyncPrinter(os.Stderr),
-			logExecCmd: true,
-			logInfo:    true,
+			printer: newSyncPrinter(os.Stderr),
+			debug:   true,
+			logInfo: true,
 		}
 		logger.writerFor = func(localDir string) io.Writer {
 			return prefixer.New(os.Stderr, func() string {
@@ -79,7 +88,7 @@ func prefix(workspace, localDir string) string {
 }
 
 func (p *progressLogger) eventExecCmd(args []string, dir string) {
-	if p.logExecCmd {
+	if p.debug {
 		w := p.writerFor(dir)
 		fmt.Fprintln(w, color.CyanString("+ %s", gitCommandLine(args))) //nolint:errcheck // Debug output cannot determine the outcome of a Git operation.
 	}

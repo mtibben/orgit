@@ -17,9 +17,7 @@ import (
 
 const apiPageSize = 100
 
-var knownGitProviders = []repoProvider{
-	newGithubRepoProvider(),
-}
+type repoProviders []repoProvider
 
 var errRepoNotFound = errors.New("repo not found")
 var errInvalidRepoPath = errors.New("invalid repository path")
@@ -63,15 +61,18 @@ func apiError(err error, resp *http.Response) error {
 	return err
 }
 
-func init() {
+func newRepoProviders() repoProviders {
 	glabHosts := strings.Split(os.Getenv("GITLAB_HOSTS"), ",")
 	glabHosts = append(glabHosts, "gitlab.com")
 	slices.Sort(glabHosts)
 	glabHosts = slices.Compact(glabHosts)
 
+	providers := make(repoProviders, 0, len(glabHosts)+1)
+	providers = append(providers, newGithubRepoProvider())
 	for _, host := range glabHosts {
-		knownGitProviders = append(knownGitProviders, newGitlabRepoProvider(host))
+		providers = append(providers, newGitlabRepoProvider(host))
 	}
+	return providers
 }
 
 type repoProvider interface {
@@ -81,29 +82,37 @@ type repoProvider interface {
 	getRepo(ctx context.Context, repoPath string) (remoteRepo, error)
 }
 
-func repoProviderFor(ctx context.Context, s string) (repoProvider, error) {
-	for _, provider := range knownGitProviders {
-		if !provider.isMatch(s) {
-			continue
-		}
-		// Share connections and rate limits between discovery and tidy, but
-		// keep credentials local to this sync instead of caching them globally.
-		switch p := provider.(type) {
-		case githubRepoProvider:
-			if err := p.initClient(ctx); err != nil {
-				return nil, err
-			}
-			return p, nil
-		case gitlabRepoProvider:
-			if err := p.initClient(ctx); err != nil {
-				return nil, err
-			}
-			return p, nil
-		default:
-			return provider, nil
+func (providers repoProviders) match(s string) repoProvider {
+	for _, provider := range providers {
+		if provider.isMatch(s) {
+			return provider
 		}
 	}
-	return nil, fmt.Errorf("unknown repository provider for %q. For self-hosted GitLab, add the hostname to GITLAB_HOSTS", s)
+	return nil
+}
+
+func (providers repoProviders) resolve(ctx context.Context, s string, debug bool) (repoProvider, error) {
+	provider := providers.match(s)
+	if provider == nil {
+		return nil, fmt.Errorf("unknown repository provider for %q. For self-hosted GitLab, add the hostname to GITLAB_HOSTS", s)
+	}
+	// Share connections and rate limits between discovery and tidy, but
+	// keep credentials local to this sync instead of caching them globally.
+	switch p := provider.(type) {
+	case githubRepoProvider:
+		if err := p.initClient(ctx); err != nil {
+			return nil, err
+		}
+		return p, nil
+	case gitlabRepoProvider:
+		p.debug = debug
+		if err := p.initClient(ctx); err != nil {
+			return nil, err
+		}
+		return p, nil
+	default:
+		return provider, nil
+	}
 }
 
 type genericRepoProvider struct {
@@ -253,6 +262,7 @@ type gitlabRepoProvider struct {
 	host          string
 	client        *gitlab.Client
 	authenticated bool
+	debug         bool
 }
 
 func newGitlabRepoProvider(host string) gitlabRepoProvider {
@@ -278,7 +288,7 @@ func (gl *gitlabRepoProvider) initClient(ctx context.Context) error {
 		gitlab.WithBaseURL("https://" + gl.host),
 		gitlab.WithHTTPClient(apiHTTPClient(cleanhttp.DefaultPooledTransport())),
 	}
-	if logLevelFlag == "debug" {
+	if gl.debug {
 		options = append(options, gitlab.WithCustomLogger(log.New(os.Stderr, "", log.LstdFlags)))
 	}
 

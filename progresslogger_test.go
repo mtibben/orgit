@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -47,6 +48,19 @@ func TestQuietSyncSuppressesProgress(t *testing.T) {
 	logger.endProgressLine("complete")
 	if out.Len() != 0 {
 		t.Errorf("quiet sync wrote %q", out.String())
+	}
+}
+
+func TestJSONSyncSuppressesOnlyItsOwnDebugOutput(t *testing.T) {
+	text := newSyncLogger("debug", false)
+	json := newSyncLogger("debug", true)
+	var output bytes.Buffer
+	text.writerFor = func(string) io.Writer { return &output }
+	json.writerFor = text.writerFor
+	json.eventExecCmd([]string{"fetch"}, "project")
+	text.eventExecCmd([]string{"status"}, "project")
+	if got := output.String(); strings.Contains(got, "fetch") || !strings.Contains(got, "git status") {
+		t.Fatalf("unexpected debug output %q", got)
 	}
 }
 

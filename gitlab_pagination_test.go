@@ -177,8 +177,7 @@ func TestGitlabPartialListingPreventsTidy(t *testing.T) {
 				t.Fatal(err)
 			}
 			gl.client = client
-			useProvider(t, gl)
-			if err := doSync(context.Background(), "git.example.org/team", false, false, false, true, newProgressLogger("quiet")); err == nil {
+			if err := doSync(context.Background(), repoProviders{gl}, "git.example.org/team", false, false, false, true, newProgressLogger("quiet")); err == nil {
 				t.Fatal("accepted incomplete listing")
 			}
 			checkFile(t, notes, "local")

@@ -19,12 +19,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var logLevelFlag = "info"
-
 const archiveDir = ".archive"
 const trashDir = ".trash"
 
-func newSyncCommand() *cobra.Command {
+func newSyncCommand(providers repoProviders) *cobra.Command {
+	var logLevelFlag string
 	var jsonOutput bool
 	noCloneFlag := false
 	noUpdateFlag := false
@@ -44,17 +43,9 @@ func newSyncCommand() *cobra.Command {
 			// Sync reports its own errors, including cancellation and JSON output.
 			cmd.SilenceErrors, cmd.SilenceUsage = true, true
 			orgUrlArg := args[0]
-			if jsonOutput {
-				// The API client's debug logger also reads this flag.
-				defer func(level string) { logLevelFlag = level }(logLevelFlag)
-				logLevelFlag = "quiet"
-			}
-			logger := newProgressLogger(logLevelFlag)
-			if jsonOutput {
-				logger.report = newJSONReport()
-			}
+			logger := newSyncLogger(logLevelFlag, jsonOutput)
 			err := runUntilInterrupted(cmd.Context(), logger, func(ctx context.Context) error {
-				return doSync(ctx, orgUrlArg, !noCloneFlag, !noUpdateFlag, !noArchiveFlag, tidyFlag, logger)
+				return doSync(ctx, providers, orgUrlArg, !noCloneFlag, !noUpdateFlag, !noArchiveFlag, tidyFlag, logger)
 			})
 			if jsonOutput {
 				logger.report.finishSync(logger.workspace, logger.stats, err)
@@ -142,7 +133,7 @@ func prepareSyncWorkspace(logger *progressLogger) (syncWorkspace, error) {
 	return syncWorkspace{root: root, ignore: ignore}, nil
 }
 
-func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy bool, logger *progressLogger) error {
+func doSync(ctx context.Context, providers repoProviders, orgUrlStr string, clone, update, archive, tidy bool, logger *progressLogger) error {
 	repoPath, err := parseNamespace(orgUrlStr)
 	if err != nil {
 		return err
@@ -151,7 +142,7 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 	if err != nil {
 		return err
 	}
-	provider, err := repoProviderFor(ctx, repoPath.String())
+	provider, err := providers.resolve(ctx, repoPath.String(), logger.debug)
 	if err != nil {
 		return err
 	}

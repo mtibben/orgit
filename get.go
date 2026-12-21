@@ -18,15 +18,12 @@ import (
 
 var sshLocationFormat = regexp.MustCompile(`^([^@]+@[^:]+):(.+)$`)
 
-func getGitUrl(origGitUrlStr string) (*url.URL, error) {
+func getGitUrl(providers repoProviders, origGitUrlStr string) (*url.URL, error) {
 	gitUrlStr := origGitUrlStr
 
 	// normalise git URL for known git providers
-	for _, provider := range knownGitProviders {
-		if provider.isMatch(origGitUrlStr) {
-			gitUrlStr = provider.normaliseGitURL(origGitUrlStr)
-			break
-		}
+	if provider := providers.match(origGitUrlStr); provider != nil {
+		gitUrlStr = provider.normaliseGitURL(origGitUrlStr)
 	}
 
 	gitUrl, err := url.Parse(gitUrlStr)
@@ -42,13 +39,13 @@ func getGitUrl(origGitUrlStr string) (*url.URL, error) {
 	return gitUrl, nil
 }
 
-func parseGetArg(arg string, jsonOutput bool) (*url.URL, string, error) {
+func parseGetArg(providers repoProviders, arg string, jsonOutput bool) (*url.URL, string, error) {
 	// Only the repository is a URL. Refs can contain literal % and @ characters.
 	location, ref, hasRef := strings.Cut(arg, "@")
 	if jsonOutput && (strings.Contains(arg, "?") || !safeJSONLocation(location, hasRef)) {
 		return nil, "", errInvalidRepoPath
 	}
-	repo, err := getGitUrl(location)
+	repo, err := getGitUrl(providers, location)
 	if jsonOutput && (err != nil || repo.User != nil) {
 		return nil, "", errInvalidRepoPath
 	}
@@ -68,7 +65,7 @@ func safeJSONLocation(location string, hasRef bool) bool {
 	return location != "" && (!hasRef || strings.Contains(hostPath, "/"))
 }
 
-func newGetCommand() *cobra.Command {
+func newGetCommand(providers repoProviders) *cobra.Command {
 	var update, jsonOutput bool
 
 	var cmdGet = &cobra.Command{
@@ -90,12 +87,12 @@ Arguments:
 				return workspaceFailure(cmd, jsonOutput, err)
 			}
 			if jsonOutput {
-				return getJSON(cmd.Context(), cmd.OutOrStdout(), root, args, update)
+				return getJSON(cmd.Context(), providers, cmd.OutOrStdout(), root, args, update)
 			}
 			// Argument errors still get Cobra's usage. Report runtime failures once.
 			cmd.SilenceErrors, cmd.SilenceUsage = true, true
 			for _, gitUrlArg := range args {
-				gitUrl, branchOrCommit, err := parseGetArg(gitUrlArg, false)
+				gitUrl, branchOrCommit, err := parseGetArg(providers, gitUrlArg, false)
 				if err != nil {
 					cmd.PrintErrln(err)
 					return err
@@ -128,10 +125,10 @@ Arguments:
 	return cmdGet
 }
 
-func getJSON(ctx context.Context, out io.Writer, root string, args []string, update bool) error {
+func getJSON(ctx context.Context, providers repoProviders, out io.Writer, root string, args []string, update bool) error {
 	report := newJSONReport()
 	for i, arg := range args {
-		repo, ref, err := parseGetArg(arg, true)
+		repo, ref, err := parseGetArg(providers, arg, true)
 		if err != nil {
 			report.fail("invalid_repository", "", fmt.Sprintf("Invalid repository argument %d", i+1))
 			continue

@@ -12,12 +12,16 @@ import (
 var Version = "dev"
 
 func newRootCommand(args []string) *cobra.Command {
+	return newRootCommandWithProviders(args, newRepoProviders())
+}
+
+func newRootCommandWithProviders(args []string, providers repoProviders) *cobra.Command {
 	root := &cobra.Command{
 		Use:     "orgit",
 		Short:   "orgit is a tool for organising git repositories",
 		Version: Version,
 	}
-	root.AddCommand(newGetCommand(), newSyncCommand(), newListCommand())
+	root.AddCommand(newGetCommand(providers), newSyncCommand(providers), newListCommand())
 	root.SetArgs(args)
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		if !jsonRequested(cmd, args) {
