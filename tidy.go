@@ -335,7 +335,15 @@ func applyMoves(ctx context.Context, moves []workspaceMove, logger *progressLogg
 		if err := os.Rename(src, dst); err != nil {
 			return fmt.Errorf("couldn't move %q to %q: %w", src, dst, err)
 		}
-		logger.info(fmt.Sprintf("Moved '%s' to '%s'", src, dst))
+		if logger.report != nil {
+			action := "moved"
+			if strings.HasPrefix(move.to, trashDir+"/") {
+				action = "trashed"
+			}
+			logger.report.Moves = append(logger.report.Moves, jsonMove{action, move.from, move.to})
+		} else {
+			logger.info(fmt.Sprintf("Moved '%s' to '%s'", src, dst))
+		}
 	}
 	return nil
 }

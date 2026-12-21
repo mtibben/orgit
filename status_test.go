@@ -274,4 +274,13 @@ func TestListStatusAcrossWorkerBatches(t *testing.T) {
 	if got := listOutput(t, "--status"); got != want.String() {
 		t.Errorf("got %q, want %q", got, want.String())
 	}
+	got := runJSON(t, false, "list", "--json", "--status")
+	if len(got.Repositories) != listWorkerLimit+4 {
+		t.Fatalf("unexpected number of rows: %d", len(got.Repositories))
+	}
+	for i, row := range got.Repositories {
+		if row["path"] != fmt.Sprintf("project-%02d", i) || row["branch"] != "main" || row["dirty"] != false {
+			t.Errorf("unexpected row %d: %v", i, row)
+		}
+	}
 }

@@ -118,6 +118,35 @@ orgit list --tree --archived --full-path
 
 With `--tree --full-path`, the absolute workspace path appears once at the top. With `--archived`, the tree starts in the archive directory.
 
+### JSON output
+
+Use `--json` with `list`, `get` or `sync` to write one JSON document to stdout. Each document includes `repositories` and `errors` arrays, even when empty. Check the exit code **and** read the document. A failed operation exits with code 1 and keeps any successful results. Interrupting sync once exits with code 130 after reporting progress so far.
+
+```shell
+orgit list --status --json | jq -r '.repositories[] | select(.dirty) | .path'
+orgit get github.com/example/project@latest --json
+orgit sync github.com/example --json
+```
+
+`list --json` returns paths in sorted order without running Git. Add `--status` for branch and change counts, or `--dirty` to filter the results. Paths are relative to the workspace (or the archive with `--archived`) unless you use `--full-path`. You can't combine `--tree` and `--json`.
+
+```json
+{"repositories":[{"path":"github.com/example/project","branch":"main","dirty":true,"ahead":2,"behind":0,"staged":1,"modified":3,"untracked":0,"conflicted":0}],"errors":[]}
+```
+
+`get --json` processes every argument in order, even after a failure. Each success reports `cloned`, `updated` or `skipped`, plus the requested ref if supplied. A skipped checkout stays untouched. Only completed checkouts with a revision include `resolved_ref` and `commit`. Use Git's credential helpers for authentication. JSON mode rejects credentials and query strings in repository URLs.
+
+```json
+{"repositories":[{"path":"github.com/example/project","action":"cloned","requested_ref":"latest","resolved_ref":"v1.4.2","commit":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"}],"errors":[]}
+```
+
+`sync --json` reports `complete`, `incomplete` or `cancelled`. It suppresses progress and debug logging. Completed operations appear in path order. Unfinished work counts toward the summary only. When `--tidy` moves files or repositories, a `moves` array records each completed move with `action` (`moved` or `trashed`), `from` and `to` relative to the workspace.
+
+```json
+{"status":"incomplete","summary":{"total":2,"cloned":0,"updated":1,"skipped":0,"archived":0,"failed":1,"unfinished":0},"repositories":[{"path":"github.com/example/api","action":"updated"},{"path":"github.com/example/web","action":"failed"}],"errors":[{"code":"repository_failed","path":"github.com/example/web","message":"Could not sync repository"}]}
+```
+
+Use `errors[].code` for automation. Errors include a short message and a repository path when available. Raw Git diagnostics and API responses can contain credentials, so JSON omits them.
 
 ## Configuration
 

@@ -104,6 +104,9 @@ func (c *getCmdContext) getLatest(repo *url.URL, existing bool) error {
 	if err != nil {
 		return fmt.Errorf("resolving @latest for %s: %w", c.workingDir, err)
 	}
+	if c.result != nil {
+		c.result.ResolvedRef = tag.name
+	}
 	if c.stdout != nil {
 		fmt.Fprintf(c.stdout, "Resolved @latest to %s\n", tag.name)
 	}
@@ -166,6 +169,9 @@ func (c *getCmdContext) checkoutRelease(tag releaseTag, stashChanges bool) error
 	object, commit, ok := strings.Cut(resolved, "\n")
 	if !ok || object != tag.object {
 		return fmt.Errorf("tag %q changed during @latest resolution", tag.name)
+	}
+	if c.result != nil {
+		c.result.Commit = commit
 	}
 	if stashChanges {
 		if err := c.stash(); err != nil {

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -27,18 +28,28 @@ func (stalledProvider) listRepos(ctx context.Context, _ string, _ bool, _ chan r
 
 func TestSyncInterruptDuringDiscovery(t *testing.T) {
 	// Run the CLI in a child because it handles process signals and calls os.Exit.
-	if os.Getenv("ORGIT_TEST_INTERRUPT") == "1" {
+	if mode := os.Getenv("ORGIT_TEST_INTERRUPT"); mode != "" {
 		provider := useWorkspaceProvider(t)
 		knownGitProviders = []repoProvider{stalledProvider{provider}}
-		rootCmd.SetArgs([]string{"sync", "git.example.org/team"})
+		args := []string{"sync", "git.example.org/team"}
+		if mode == "json" {
+			args = append(args, "--json")
+		}
+		rootCmd.SetArgs(args)
 		main()
 		t.Fatal("interrupted sync returned success")
 	}
 
+	for _, mode := range []string{"text", "json"} {
+		t.Run(mode, func(t *testing.T) { interruptSync(t, mode) })
+	}
+}
+
+func interruptSync(t *testing.T, mode string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSyncInterruptDuringDiscovery$")
-	child.Env = append(os.Environ(), "ORGIT_TEST_INTERRUPT=1", "ORGIT_WORKSPACE="+t.TempDir())
+	child.Env = append(os.Environ(), "ORGIT_TEST_INTERRUPT="+mode, "ORGIT_WORKSPACE="+t.TempDir())
 	var stderr bytes.Buffer
 	child.Stderr = &stderr
 	stdout, err := child.StdoutPipe()
@@ -48,7 +59,8 @@ func TestSyncInterruptDuringDiscovery(t *testing.T) {
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || line != "ready\n" {
+	reader := bufio.NewReader(stdout)
+	if line, err := reader.ReadString('\n'); err != nil || line != "ready\n" {
 		cancel()
 		_ = child.Wait()
 		t.Fatalf("sync failed to start listing: %q, %v, %s", line, err, stderr.String())
@@ -58,8 +70,16 @@ func TestSyncInterruptDuringDiscovery(t *testing.T) {
 		_ = child.Wait()
 		t.Fatal(err)
 	}
-	if err := child.Wait(); child.ProcessState.ExitCode() != 130 {
+	output, readErr := io.ReadAll(reader)
+	if err := child.Wait(); child.ProcessState.ExitCode() != 130 || readErr != nil {
 		t.Fatalf("expected exit 130 on first interrupt, got %v: %s", err, stderr.String())
+	}
+	if mode == "json" {
+		got := decodeOutput(t, output)
+		if got.Status != "cancelled" || got.Summary["total"] != 0 || len(got.Errors) != 1 || got.Errors[0].Code != "cancelled" || stderr.Len() > 0 {
+			t.Fatalf("unexpected interrupted output: %s, stderr %q", output, stderr.String())
+		}
+		return
 	}
 	for _, want := range []string{"Listing repositories", "Aborting sync", "Sync cancelled"} {
 		if !strings.Contains(stderr.String(), want) {
