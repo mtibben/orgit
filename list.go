@@ -115,7 +115,9 @@ func (opts listOptions) list(ctx context.Context, baseDir string, out io.Writer)
 	var table *tabwriter.Writer
 	if opts.status {
 		table = tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(table, "REPOSITORY\tBRANCH\tSTATUS")
+		if _, err := fmt.Fprintln(table, "REPOSITORY\tBRANCH\tSTATUS"); err != nil {
+			return err
+		}
 		out = table
 	}
 	if opts.tree {
@@ -124,7 +126,9 @@ func (opts listOptions) list(ctx context.Context, baseDir string, out io.Writer)
 		for _, entry := range entries {
 			dir := opts.displayPath(baseDir, entry.dir)
 			if opts.status {
-				fmt.Fprintf(table, "%s\t%s\t%s\n", displayName(dir), entry.status.branch, entry.status.summary())
+				if _, err := fmt.Fprintf(table, "%s\t%s\t%s\n", displayName(dir), entry.status.branch, entry.status.summary()); err != nil {
+					return err
+				}
 			} else if _, err := fmt.Fprintln(out, dir); err != nil {
 				return err
 			}

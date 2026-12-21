@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -31,8 +32,14 @@ func TestCancelSyncCommandStopsHelpers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer reader.Close()
-			defer writer.Close()
+			t.Cleanup(func() {
+				if err := reader.Close(); err != nil {
+					t.Error(err)
+				}
+				if err := writer.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+					t.Error(err)
+				}
+			})
 			cmd.ExtraFiles = []*os.File{writer}
 			if err := reader.SetReadDeadline(time.Now().Add(6 * time.Second)); err != nil {
 				t.Fatal(err)
@@ -40,10 +47,14 @@ func TestCancelSyncCommandStopsHelpers(t *testing.T) {
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			writer.Close()
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
 			defer func() {
 				if t.Failed() {
-					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+						t.Error(err)
+					}
 				}
 			}()
 			pipe := bufio.NewReader(reader)

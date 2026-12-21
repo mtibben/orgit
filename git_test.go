@@ -325,3 +325,11 @@ func TestGetUpdateToTagSkipsUpstreamMerge(t *testing.T) {
 	}
 	checkFile(t, filepath.Join(c.workingDir, "tracked"), "original")
 }
+
+func mustParseGitRepo(s string) *url.URL {
+	u, err := url.Parse(s)
+	if err != nil {
+		panic(err)
+	}
+	return u
+}

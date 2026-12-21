@@ -69,14 +69,17 @@ func newProgressLogger(logLevel string) *progressLogger {
 }
 
 func prefix(localDir string) string {
-	relDir, _ := filepath.Rel(getWorkspaceDir(), localDir)
+	relDir, err := filepath.Rel(getWorkspaceDir(), localDir)
+	if err != nil {
+		relDir = localDir
+	}
 	return color.HiBlackString("%s ", relDir)
 }
 
 func (p *progressLogger) eventExecCmd(cmd, dir string) {
 	if p.logExecCmd {
 		w := p.writerFor(dir)
-		fmt.Fprintln(w, color.CyanString("+ %s", cmd))
+		fmt.Fprintln(w, color.CyanString("+ %s", cmd)) //nolint:errcheck // Debug output cannot determine the outcome of a Git operation.
 	}
 }
 

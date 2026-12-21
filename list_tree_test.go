@@ -128,10 +128,7 @@ func TestListTreeQuotesControlCharacters(t *testing.T) {
 func TestListTreeWriteError(t *testing.T) {
 	w := t.TempDir()
 	writeFile(t, filepath.Join(w, "team/project/.git/HEAD"), "local")
-	reader, writer := io.Pipe()
-	reader.Close()
-	defer writer.Close()
-	if err := (listOptions{tree: true}).list(context.Background(), w, writer); !errors.Is(err, io.ErrClosedPipe) {
+	if err := (listOptions{tree: true}).list(context.Background(), w, brokenOutput{}); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("expected output error, got %v", err)
 	}
 }
@@ -195,6 +192,21 @@ func BenchmarkListTree(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if err := opts.writeTree("", entries, io.Discard); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+type brokenOutput struct{}
+
+func (brokenOutput) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestStatusOutputFailure(t *testing.T) {
+	w := gitWorkspace(t)
+	git(t, w, "init", filepath.Join(w, "project"))
+	for _, tree := range []bool{false, true} {
+		err := (listOptions{status: true, tree: tree}).list(context.Background(), w, brokenOutput{})
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("tree=%t: expected write error, got %v", tree, err)
 		}
 	}
 }

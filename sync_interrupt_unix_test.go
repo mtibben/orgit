@@ -63,12 +63,12 @@ func interruptSync(t *testing.T, mode string) {
 	reader := bufio.NewReader(stdout)
 	if line, err := reader.ReadString('\n'); err != nil || line != "ready\n" {
 		cancel()
-		_ = child.Wait()
+		_ = child.Wait() //nolint:errcheck // Reap the cancelled child and report the original failure.
 		t.Fatalf("sync failed to start listing: %q, %v, %s", line, err, stderr.String())
 	}
 	if err := child.Process.Signal(os.Interrupt); err != nil {
 		cancel()
-		_ = child.Wait()
+		_ = child.Wait() //nolint:errcheck // Reap the cancelled child and report the signal failure.
 		t.Fatal(err)
 	}
 	output, readErr := io.ReadAll(reader)

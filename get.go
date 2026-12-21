@@ -15,14 +15,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func mustParseGitRepo(s string) *url.URL {
-	u, err := url.Parse(s)
-	if err != nil {
-		panic(err)
-	}
-	return u
-}
-
 var sshLocationFormat = regexp.MustCompile(`^([^@]+@[^:]+):(.+)$`)
 
 func getGitUrl(origGitUrlStr string) (*url.URL, error) {
@@ -40,7 +32,7 @@ func getGitUrl(origGitUrlStr string) (*url.URL, error) {
 	if err != nil {
 		if sshLocationFormat.MatchString(gitUrlStr) {
 			parts := sshLocationFormat.FindStringSubmatch(gitUrlStr)
-			gitUrl = mustParseGitRepo(fmt.Sprintf("ssh://%s/%s", parts[2], parts[3]))
+			return url.Parse(fmt.Sprintf("ssh://%s/%s", parts[2], parts[3]))
 		} else {
 			return nil, fmt.Errorf("invalid git url '%s", origGitUrlStr)
 		}
@@ -257,7 +249,10 @@ type getCmdContext struct {
 }
 
 func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update bool) error {
-	existing := dirExists(c.workingDir)
+	existing, err := dirExists(c.workingDir)
+	if err != nil {
+		return err
+	}
 	if c.result != nil {
 		c.result.Action = "cloned"
 		if existing {
@@ -265,7 +260,11 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 		}
 	}
 	if existing {
-		if !isGitRepo(c.workingDir) {
+		gitDir, err := dirExists(filepath.Join(c.workingDir, ".git"))
+		if err != nil {
+			return err
+		}
+		if !gitDir {
 			return fmt.Errorf("'%s' already exists but is not a git repository", c.workingDir)
 		}
 		if !update {
@@ -275,7 +274,7 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 			return nil
 		}
 		if c.stderr != nil {
-			fmt.Fprintf(c.stderr, "In '%s'\n", c.workingDir)
+			fmt.Fprintf(c.stderr, "In '%s'\n", c.workingDir) //nolint:errcheck // Progress on stderr is best effort.
 		}
 	}
 
@@ -400,7 +399,11 @@ func (c *getCmdContext) checkout(ref string) error {
 }
 
 func (c *getCmdContext) checkUpdateLock() error {
-	if fileExists(filepath.Join(c.workingDir, ".git", "index.lock")) {
+	locked, err := fileExists(filepath.Join(c.workingDir, ".git", "index.lock"))
+	if err != nil {
+		return err
+	}
+	if locked {
 		return fmt.Errorf("can't update '%s', another git process seems to be running in this repository: .git/index.lock exists", c.workingDir)
 	}
 

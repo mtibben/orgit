@@ -47,6 +47,19 @@ Either
  2. install using your go toolchain: `go install github.com/mtibben/orgit@latest`.
 
 
+## Development
+
+Run `make check` to run all the checks used for pull requests. You can also run each check separately.
+
+| Target | What it checks |
+| --- | --- |
+| `make lint` | Linter configuration, Go formatting, imports and static analysis |
+| `make test` | Go tests using local Git repositories and simulated API responses |
+| `make test-race` | Race detection and statement coverage, saved to `coverage.out` |
+| `make check-build` | Cross-compilation for Linux, macOS and Windows |
+
+Install the [golangci-lint binary](https://golangci-lint.run/docs/welcome/install/local/) at the version in `.tool-versions`. CI reads the same file. With mise, run `mise exec -- make check`. If a diagnostic needs an exception, limit it to the affected line and explain why it is safe to ignore.
+
 ## Example use
 
 ```shell

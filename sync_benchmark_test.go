@@ -73,7 +73,7 @@ func BenchmarkTidyLookups(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	repos := []remoteRepo{testRemoteRepo("current")}
+	repos := []syncTarget{testSyncTarget("current")}
 	provider := &delayedProvider{}
 	ignore, logger := getIgnorePatterns(), newProgressLogger("quiet")
 	b.ResetTimer()

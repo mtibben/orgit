@@ -71,6 +71,16 @@ func testRemoteRepo(name string) remoteRepo {
 	return remoteRepo{name: repo, cloneURL: repo.gitURL(), defaultBranch: "trunk"}
 }
 
+func testSyncTarget(name string) syncTarget {
+	repo := testRemoteRepo(name)
+	return syncTarget{remoteRepo: repo, gitURL: mustParseGitRepo(repo.cloneURL)}
+}
+
+func isGitRepo(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil && info.IsDir()
+}
+
 func TestSyncWorkspace(t *testing.T) {
 	workspace := gitWorkspace(t)
 	project := testRemoteRepo("project")
@@ -183,7 +193,7 @@ func TestCancelledWorkerIsUnfinished(t *testing.T) {
 	logger.printer = newSyncPrinter(&out)
 	workers := newSyncReposWorkerPool(ctx, true, true, true, logger)
 	cancel()
-	workers.submit(testRemoteRepo("pending"))
+	workers.submit(testSyncTarget("pending"))
 	if err := workers.wait(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
@@ -221,7 +231,7 @@ func TestCancelledSyncExcludesAbsentArchive(t *testing.T) {
 	logger := newProgressLogger("info")
 	logger.printer = newSyncPrinter(&out)
 	workers := newSyncReposWorkerPool(ctx, true, true, true, logger)
-	absent := testRemoteRepo("absent")
+	absent := testSyncTarget("absent")
 	absent.isArchived = true
 	cancel()
 	workers.submit(absent)
@@ -557,7 +567,7 @@ func TestSyncSkipsTidyAfterIncompleteListing(t *testing.T) {
 			provider := useWorkspaceProvider(t, testRemoteRepo("first"))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			if cause == context.Canceled {
+			if errors.Is(cause, context.Canceled) {
 				cancel()
 			} else {
 				provider.listErr = cause
@@ -891,4 +901,40 @@ func TestTidyRechecksPlannedMoves(t *testing.T) {
 	}
 	checkFile(t, src, "original")
 	checkFile(t, dst, "created during sync")
+}
+
+func TestSyncInvalidCloneURL(t *testing.T) {
+	for _, tc := range []struct {
+		name, url      string
+		tidy, archived bool
+	}{
+		{"streaming", "https://git.example.org/team/bad%zz.git", false, false},
+		{"archived", "https://git.example.org/team/bad%zz.git", false, true},
+		{"missing host", "/team/project.git", true, false},
+		{"missing project", "https://git.example.org/.git", true, false},
+		{"parent path", "https://git.example.org/team/%2e%2e/project.git", true, false},
+		{"empty", "", true, true},
+		{"tidy", "https://git.example.org/team/bad%zz.git", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := gitWorkspace(t)
+			bad := testRemoteRepo("broken")
+			bad.cloneURL, bad.isArchived = tc.url, tc.archived
+			useWorkspaceProvider(t, bad, testRemoteRepo("valid"))
+			notes := filepath.Join(w, "git.example.org/team/notes")
+			writeFile(t, notes, "keep")
+			logger := newProgressLogger("quiet")
+			err := doSync(context.Background(), "git.example.org/team", false, false, true, tc.tidy, logger)
+			if err == nil || !strings.Contains(err.Error(), "clone URL") {
+				t.Fatalf("expected invalid clone URL, got %v", err)
+			}
+			if tc.tidy && logger.stats.total != 0 {
+				t.Fatalf("started tidy with an incomplete listing: %+v", logger.stats)
+			}
+			if !tc.tidy && logger.stats.skipped != 1 {
+				t.Fatalf("lost the valid repository after a bad URL: %+v", logger.stats)
+			}
+			checkFile(t, notes, "keep")
+		})
+	}
 }

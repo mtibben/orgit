@@ -52,7 +52,7 @@ func (p tidyPaths) contains(name string) bool {
 	return false
 }
 
-func planTidy(ctx context.Context, group repoName, repos []remoteRepo, provider repoProvider, ignored ignorePatterns, logger *progressLogger) (tidyPlan, error) {
+func planTidy(ctx context.Context, group repoName, repos []syncTarget, provider repoProvider, ignored ignorePatterns, logger *progressLogger) (tidyPlan, error) {
 	var plan tidyPlan
 	root := group.String()
 	keep := tidyPaths{roots: make(map[string]bool), parents: make(map[string]bool)}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -63,7 +64,8 @@ func readRepoStatus(ctx context.Context, dir string, details bool) (repoStatus, 
 	cmd.Env = append(cmd.Environ(), "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.Output()
 	if err != nil {
-		if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
 			return repoStatus{}, fmt.Errorf("git status: %s", strings.TrimSpace(string(exit.Stderr)))
 		}
 		return repoStatus{}, fmt.Errorf("git status: %w", err)
