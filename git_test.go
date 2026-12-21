@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net/url"
 	"os"
@@ -91,6 +92,46 @@ func getProject(t *testing.T, repo *url.URL, update bool) error {
 		stderr:       io.Discard,
 	}
 	return c.doGet(repo, "", update)
+}
+
+func TestDefaultBranchDiscovery(t *testing.T) {
+	gitWorkspace(t)
+	repo := mustParseGitRepo("https://git.example.org/team/project.git")
+	remote := localRemote(t, repo.String())
+	git(t, remote, "branch", "-m", "release/stable")
+	if err := newRootCommand([]string{"get", repo.String()}).Execute(); exitCode(err) != 0 {
+		t.Fatal(err)
+	}
+	dir := getLocalDir(repo)
+	c := getCmdContext{workingDir: dir, shellCommand: newShellCmd}
+
+	// A checkout without origin/HEAD needs to repair the local symbolic ref.
+	git(t, dir, "remote", "set-head", "origin", "--delete")
+	if branch, err := c.getDefaultBranchName(); err != nil || branch != "release/stable" {
+		t.Fatalf("recover missing origin/HEAD: got %q, %v", branch, err)
+	}
+	if got := git(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD"); got != "refs/remotes/origin/release/stable" {
+		t.Fatalf("unexpected origin/HEAD: %q", got)
+	}
+
+	// The cached branch remains usable offline. Without it, fail closed.
+	git(t, dir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing"))
+	if branch, err := c.getDefaultBranchName(); err != nil || branch != "release/stable" {
+		t.Fatalf("cached origin/HEAD: got %q, %v", branch, err)
+	}
+	git(t, dir, "remote", "set-head", "origin", "--delete")
+	if branch, err := c.getDefaultBranchName(); err == nil || branch != "" || !strings.Contains(err.Error(), "symbolic-ref") {
+		t.Fatalf("missing origin/HEAD and unavailable remote: got %q, %v", branch, err)
+	}
+}
+
+func TestDefaultBranchEmptyRepository(t *testing.T) {
+	dir := gitWorkspace(t)
+	git(t, dir, "init", "-b", "trunk")
+	c := getCmdContext{workingDir: dir, shellCommand: newShellCmd}
+	if _, err := c.getDefaultBranchName(); !errors.Is(err, errNoCommits) {
+		t.Fatalf("expected no commits, got %v", err)
+	}
 }
 
 func TestGetUpdatePreservesLocalChanges(t *testing.T) {

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -27,9 +29,18 @@ func newRootCommand(args []string) *cobra.Command {
 	return root
 }
 
-func main() {
-	if err := newRootCommand(os.Args[1:]).Execute(); err != nil {
-		// Cobra already writes command errors to stderr. Keep stdout usable in pipelines.
-		os.Exit(1)
+// Commands and Cobra handle output. Only the entry point exits the process.
+func exitCode(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, context.Canceled):
+		return 130
+	default:
+		return 1
 	}
+}
+
+func main() {
+	os.Exit(exitCode(newRootCommand(os.Args[1:]).Execute()))
 }

@@ -131,11 +131,13 @@ Arguments:
 			if jsonOutput {
 				return getJSON(cmd.OutOrStdout(), args, update)
 			}
+			// Argument errors still get Cobra's usage. Report runtime failures once.
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
 			for _, gitUrlArg := range args {
 				gitUrl, branchOrCommit, err := parseArgsForGetCmd(gitUrlArg)
 				if err != nil {
 					cmd.PrintErrln(err)
-					os.Exit(1)
+					return err
 				}
 
 				dir := getLocalDir(gitUrl)
@@ -150,7 +152,7 @@ Arguments:
 				err = getCmdContext.doGet(gitUrl, branchOrCommit, update)
 				if err != nil {
 					cmd.PrintErrln(err)
-					os.Exit(1)
+					return err
 				}
 			}
 			return nil
@@ -304,22 +306,6 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 	return nil
 }
 
-func (c *getCmdContext) findDefaultBranchNameWithSetHead() (string, error) {
-	// or perhaps we need to resync?
-	setHeadResult, err := c.doExec(`git remote set-head origin --auto`)
-	if err != nil {
-		return "", err
-	}
-
-	// regex extract the branch name from the output 'origin/HEAD set to BRANCH'
-	matches := regexp.MustCompile(`origin/HEAD set to (.+)`).FindStringSubmatch(setHeadResult)
-	if len(matches) != 2 {
-		return "", fmt.Errorf("can't find default branch name in output '%s'", setHeadResult)
-	}
-
-	return matches[1], nil
-}
-
 var errNoCommits = fmt.Errorf("no commits")
 
 func (c *getCmdContext) hasNoCommits() bool {
@@ -328,24 +314,23 @@ func (c *getCmdContext) hasNoCommits() bool {
 }
 
 func (c *getCmdContext) getDefaultBranchName() (string, error) {
-	defaultBranch, err1 := c.doExec(`git symbolic-ref --short refs/remotes/origin/HEAD`)
-	if err1 != nil {
-
+	const readHead = "git symbolic-ref refs/remotes/origin/HEAD"
+	head, err := c.doExec(readHead)
+	if err != nil {
 		if c.hasNoCommits() {
 			return "", errNoCommits
 		}
-
-		var err2 error
-		defaultBranch, err2 = c.findDefaultBranchNameWithSetHead()
-		if err2 != nil {
-			// can't find default branch name, return the original err1
-			return "", err1
+		// Git's set-head message varies by version and locale. Read the
+		// symbolic ref again after Git repairs it.
+		if _, repairErr := c.doExec("git remote set-head origin --auto"); repairErr != nil {
+			return "", err
 		}
-	} else {
-		defaultBranch = strings.TrimPrefix(defaultBranch, "origin/")
+		head, err = c.doExec(readHead)
+		if err != nil {
+			return "", err
+		}
 	}
-
-	return defaultBranch, nil
+	return strings.TrimPrefix(head, "refs/remotes/origin/"), nil
 }
 
 func (c *getCmdContext) isDetachedHead() (bool, error) {

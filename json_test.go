@@ -44,7 +44,11 @@ func runJSON(t *testing.T, wantError bool, args ...string) commandOutput {
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
 	err := root.Execute()
-	if (err != nil) != wantError || stderr.Len() != 0 || strings.Contains(stdout.String(), "test-secret") {
+	wantCode := 0
+	if wantError {
+		wantCode = 1
+	}
+	if exitCode(err) != wantCode || stderr.Len() != 0 || strings.Contains(stdout.String(), "test-secret") {
 		t.Fatalf("%v: error %v, stdout %q, stderr %q", args, err, stdout.String(), stderr.String())
 	}
 	got := decodeOutput(t, stdout.Bytes())

@@ -41,6 +41,8 @@ func newSyncCommand() *cobra.Command {
  3. archive local repos that have been archived remotely by moving them to $ORGIT_WORKSPACE/.archive
 `,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Sync reports its own errors, including cancellation and JSON output.
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
 			orgUrlArg := args[0]
 			if jsonOutput {
 				// The API client's debug logger also reads this flag.
@@ -58,7 +60,7 @@ func newSyncCommand() *cobra.Command {
 				logger.report.finishSync(logger.stats, err)
 				writeErr := logger.report.write(cmd.OutOrStdout())
 				if errors.Is(err, context.Canceled) {
-					os.Exit(130)
+					return context.Canceled
 				}
 				return writeErr
 			}
@@ -66,13 +68,10 @@ func newSyncCommand() *cobra.Command {
 				if !logger.logInfo {
 					cmd.PrintErrln("Sync cancelled.")
 				}
-				os.Exit(130)
-			}
-			if err != nil {
+			} else if err != nil {
 				cmd.PrintErrln(err)
-				os.Exit(1)
 			}
-			return nil
+			return err
 		},
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			if len(args) != 0 {
