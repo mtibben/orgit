@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -112,6 +113,73 @@ func TestGetLatestCloneAndUpdate(t *testing.T) {
 	if err := c.doGet(repo, "latest", true); err != nil {
 		t.Fatalf("repeating a lightweight release: %v", err)
 	}
+}
+
+func TestGetLatestFailedCloneCanRetry(t *testing.T) {
+	for _, tc := range []string{"not a commit", "retagged during clone", "missing submodule"} {
+		t.Run(tc, func(t *testing.T) {
+			gitWorkspace(t)
+			repo := mustParseGitRepo("https://git.example.org/team/project.git")
+			remote := localRemote(t, repo.String())
+			c := latestContext(getLocalDir(repo))
+			valid := git(t, remote, "rev-parse", "HEAD")
+			git(t, remote, "tag", "v1.0.0")
+			switch tc {
+			case "not a commit":
+				git(t, remote, "tag", "-f", "v1.0.0", "HEAD:tracked")
+			case "retagged during clone":
+				git(t, remote, "commit", "--allow-empty", "-m", "advance")
+				c.CmdEchoFunc = func(cmd, dir string) {
+					if strings.HasPrefix(cmd, "git clone ") {
+						git(t, remote, "tag", "-f", "v1.0.0")
+					}
+				}
+			case "missing submodule":
+				lib := localRemote(t, "https://git.example.org/team/lib.git")
+				git(t, remote, "submodule", "add", lib, "lib")
+				git(t, remote, "submodule", "set-url", "lib", filepath.Join(t.TempDir(), "missing"))
+				git(t, remote, "commit", "-am", "unavailable library")
+				git(t, remote, "tag", "-f", "v1.0.0")
+			}
+			if err := c.doGet(repo, "latest", false); err == nil {
+				t.Fatal("expected clone to fail")
+			}
+			checkAbsent(t, c.WorkingDir)
+			if entries, err := os.ReadDir(filepath.Dir(c.WorkingDir)); err != nil || len(entries) != 0 {
+				t.Fatalf("expected no leftover clone, got %v, %v", entries, err)
+			}
+
+			// A normal get without --update should now succeed.
+			c.CmdEchoFunc = func(string, string) {}
+			git(t, remote, "tag", "-f", "v1.0.0", valid)
+			if err := c.doGet(repo, "latest", false); err != nil {
+				t.Fatal(err)
+			}
+			checkFile(t, filepath.Join(c.WorkingDir, "tracked"), "original")
+			if got := git(t, c.WorkingDir, "branch", "--show-current"); got != "" {
+				t.Fatalf("expected detached release, got branch %q", got)
+			}
+		})
+	}
+}
+
+func TestGetLatestPreservesConcurrentDestination(t *testing.T) {
+	gitWorkspace(t)
+	repo := mustParseGitRepo("https://git.example.org/team/project.git")
+	remote := localRemote(t, repo.String())
+	git(t, remote, "tag", "v1.0.0")
+	c := latestContext(getLocalDir(repo))
+	notes := filepath.Join(c.WorkingDir, "notes")
+	c.CmdEchoFunc = func(cmd, dir string) {
+		if strings.HasPrefix(cmd, "git checkout ") {
+			writeFile(t, notes, "keep")
+		}
+	}
+	if err := c.doGet(repo, "latest", false); err == nil {
+		t.Fatal("expected a conflict with the new destination")
+	}
+	checkFile(t, notes, "keep")
+	checkAbsent(t, filepath.Join(c.WorkingDir, ".git"))
 }
 
 func TestGetLatestNoRelease(t *testing.T) {
@@ -283,4 +351,51 @@ func TestGetLatestSubmoduleURLChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkFile(t, filepath.Join(c.WorkingDir, "lib/tracked"), "new library")
+}
+
+func TestGetLatestNestedSubmoduleURLChange(t *testing.T) {
+	for _, tc := range []string{"update", "retry after top-level checkout"} {
+		t.Run(tc, func(t *testing.T) {
+			gitWorkspace(t)
+			repo := mustParseGitRepo("https://git.example.org/team/project.git")
+			remote := localRemote(t, repo.String())
+			parent := localRemote(t, "https://git.example.org/team/parent.git")
+			oldLib := localRemote(t, "https://git.example.org/team/old.git")
+			newLib := localRemote(t, "https://git.example.org/team/new.git")
+			writeFile(t, filepath.Join(newLib, "tracked"), "new library")
+			git(t, newLib, "commit", "-am", "new library")
+			git(t, parent, "submodule", "add", oldLib, "nested lib")
+			git(t, parent, "commit", "-m", "initial library")
+			git(t, remote, "submodule", "add", parent, "parent lib")
+			git(t, remote, "commit", "-m", "initial parent")
+			git(t, remote, "tag", "1.0.0")
+			c := latestContext(getLocalDir(repo))
+			if err := c.doGet(repo, "latest", false); err != nil {
+				t.Fatal(err)
+			}
+			nested := filepath.Join(c.WorkingDir, "parent lib", "nested lib")
+			checkFile(t, filepath.Join(nested, "tracked"), "original")
+
+			git(t, parent, "submodule", "set-url", "nested lib", newLib)
+			git(t, parent, "submodule", "update", "--remote", "nested lib")
+			git(t, parent, "commit", "-am", "change library")
+			git(t, remote, "submodule", "update", "--remote", "parent lib")
+			git(t, remote, "commit", "-am", "change parent")
+			git(t, remote, "tag", "2.0.0")
+			if tc == "retry after top-level checkout" {
+				git(t, c.WorkingDir, "fetch", "--no-recurse-submodules", "origin", "tag", "2.0.0")
+				git(t, c.WorkingDir, "checkout", "--detach", "--no-recurse-submodules", "2.0.0")
+			}
+			if err := c.doGet(repo, "latest", true); err != nil {
+				t.Fatal(err)
+			}
+			checkFile(t, filepath.Join(nested, "tracked"), "new library")
+			if got := git(t, nested, "remote", "get-url", "origin"); got != newLib {
+				t.Fatalf("nested origin = %q, want %q", got, newLib)
+			}
+			if got := git(t, c.WorkingDir, "status", "--porcelain"); got != "" {
+				t.Fatalf("dirty checkout after update: %s", got)
+			}
+		})
+	}
 }

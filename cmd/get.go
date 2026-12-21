@@ -210,10 +210,9 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 	// Only get treats @latest specially. Sync can have a default branch
 	// literally named "latest".
 	if branchOrCommit == "latest" {
-		if err := c.getLatest(gitUrl, existing); err != nil {
-			return err
-		}
-	} else if existing {
+		return c.getLatest(gitUrl, existing)
+	}
+	if existing {
 		if err := c.doUpdate(gitUrl, branchOrCommit); err != nil {
 			if errors.Is(err, errNoCommits) {
 				return nil

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -103,29 +104,61 @@ func (c *getCmdContext) getLatest(repo *url.URL, existing bool) error {
 	if err != nil {
 		return fmt.Errorf("resolving @latest for %s: %w", c.WorkingDir, err)
 	}
-	ref := "refs/tags/" + tag.name
 	if c.Stdout != nil {
 		fmt.Fprintf(c.Stdout, "Resolved @latest to %s\n", tag.name)
 	}
-	if existing {
-		if err := c.fixRemoteConfig(repo); err != nil {
-			return err
-		}
-		if atHead[tag.object+"\t"+ref] {
-			return nil // Already on this release. Leave local edits alone.
-		}
-		// Never force a local tag to move or fetch unrelated tags.
-		// The release may change a submodule URL. Fetch its dependencies
-		// only after the new .gitmodules is in place.
+	if !existing {
+		return c.cloneRelease(repo, tag)
+	}
+	if err := c.fixRemoteConfig(repo); err != nil {
+		return err
+	}
+	ref := "refs/tags/" + tag.name
+	if !atHead[tag.object+"\t"+ref] {
+		// Never force a local tag to move or fetch dependencies from old URLs.
 		if err := c.echoEvalf("git fetch --no-tags --no-recurse-submodules origin %s", shellArg(ref+":"+ref)); err != nil {
 			return err
 		}
-	} else if err := c.cloneRepo(repo.String(), "--no-checkout --no-recurse-submodules"); err != nil {
+		if err := c.checkoutRelease(tag, true); err != nil {
+			return err
+		}
+	}
+	// An interrupted update may have checked out only the parent.
+	return c.updateReleaseSubmodules()
+}
+
+// A plain get skips existing clones. Publish the checkout only once the
+// advertised release and all its submodules are ready.
+func (c *getCmdContext) cloneRelease(repo *url.URL, tag releaseTag) error {
+	parent := filepath.Dir(c.WorkingDir)
+	if err := os.MkdirAll(parent, 0755); err != nil {
 		return err
 	}
+	tmp, err := os.MkdirTemp(parent, ".orgit-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
 
+	clone := *c
+	clone.WorkingDir = filepath.Join(tmp, filepath.Base(c.WorkingDir))
+	if err := clone.cloneRepo(repo.String(), "--no-checkout --no-recurse-submodules"); err != nil {
+		return err
+	}
+	if err := clone.checkoutRelease(tag, false); err != nil {
+		return err
+	}
+	// A fresh clone has no cached submodule URLs.
+	if err := clone.echoEval("git submodule update --init --recursive"); err != nil {
+		return err
+	}
+	return os.Rename(clone.WorkingDir, c.WorkingDir)
+}
+
+func (c *getCmdContext) checkoutRelease(tag releaseTag, stashChanges bool) error {
 	// Check the advertised object and peel it to a commit before stashing.
 	// A branch with the same name must never win over the selected tag.
+	ref := "refs/tags/" + tag.name
 	resolved, err := c.refOutput("git rev-parse " + shellArg(ref) + " " + shellArg(ref+"^{commit}"))
 	if err != nil {
 		return fmt.Errorf("resolving tag %q to a commit: %w", tag.name, err)
@@ -134,16 +167,24 @@ func (c *getCmdContext) getLatest(repo *url.URL, existing bool) error {
 	if !ok || object != tag.object {
 		return fmt.Errorf("tag %q changed during @latest resolution", tag.name)
 	}
-	if existing {
+	if stashChanges {
 		if err := c.stash(); err != nil {
 			return err
 		}
 	}
-	if err := c.echoEvalf("git checkout --detach --no-recurse-submodules %s --", shellArg(commit)); err != nil {
+	return c.echoEvalf("git checkout --detach --no-recurse-submodules %s --", shellArg(commit))
+}
+
+func (c *getCmdContext) updateReleaseSubmodules() error {
+	if !fileExists(filepath.Join(c.WorkingDir, ".gitmodules")) {
+		return nil
+	}
+	// Recursive sync alone reads stale .gitmodules in nested checkouts.
+	// foreach runs the command in each parent before descending into it.
+	const updateLevel = "git submodule sync && git -c fetch.recurseSubmodules=false submodule update --init"
+	if err := c.echoEval(updateLevel); err != nil {
 		return err
 	}
-	if existing && fileExists(filepath.Join(c.WorkingDir, ".gitmodules")) {
-		return c.echoEval("git submodule sync --recursive")
-	}
-	return nil
+	const updateNested = "if test -f .gitmodules; then " + updateLevel + "; fi"
+	return c.echoEvalf("git submodule foreach --quiet --recursive %s", shellArg(updateNested))
 }
