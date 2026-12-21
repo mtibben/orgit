@@ -344,7 +344,7 @@ func (p *syncReposWorkerPool) doWork(ctx context.Context, r syncTarget, localDir
 	}
 
 	c := getCmdContext{
-		gitCommand:  func(args ...string) *exec.Cmd { return syncGitCommand(ctx, args...) },
+		gitCommand:  func(dir string, args ...string) *exec.Cmd { return syncGitCommand(ctx, dir, args...) },
 		stdout:      p.progressWriter.writerFor(localDir),
 		stderr:      p.progressWriter.writerFor(localDir),
 		cmdEchoFunc: p.progressWriter.eventExecCmd,

@@ -13,8 +13,8 @@ import (
 
 const syncCommandGracePeriod = 2 * time.Second
 
-func syncGitCommand(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := nonInteractiveGitCommand(ctx, args...)
+func syncGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := nonInteractiveGitCommand(ctx, dir, args...)
 	// Parallel jobs cannot share terminal prompts. A new session also keeps
 	// SSH from being suspended by SIGTTIN when it tries to read /dev/tty.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

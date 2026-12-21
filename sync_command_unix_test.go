@@ -9,11 +9,45 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestCheckoutHookEnvironment(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"get", "sync"} {
+		t.Run(command, func(t *testing.T) {
+			gitWorkspace(t)
+			project := testRemoteRepo("project")
+			useWorkspaceProvider(t, project)
+			localRemote(t, project.cloneURL)
+			if err := getProject(t, mustParseGitRepo(project.cloneURL), false); err != nil {
+				t.Fatal(err)
+			}
+			dir := project.name.localPathAbsolute()
+			hooks := t.TempDir()
+			if err := os.Symlink(exe, filepath.Join(hooks, "post-checkout")); err != nil {
+				t.Fatal(err)
+			}
+			git(t, dir, "config", "core.hooksPath", hooks)
+			output := filepath.Join(hooks, "environment")
+			t.Setenv("ORGIT_TEST_CHECKOUT_ENV", output)
+			t.Setenv("GIT_TERMINAL_PROMPT", "1")
+			if command == "get" {
+				runJSON(t, false, "get", "--json", "--update", project.cloneURL)
+			} else {
+				runJSON(t, false, "sync", "--json", "git.example.org/team")
+			}
+			checkFile(t, output, dir+"\n0")
+		})
+	}
+}
 
 func TestCancelSyncCommandStopsHelpers(t *testing.T) {
 	for _, test := range []struct{ name, trap string }{
@@ -23,7 +57,7 @@ func TestCancelSyncCommandStopsHelpers(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			cmd := syncGitCommand(ctx, "-c", `alias.hold=!sh -c "$ORGIT_TEST_HELPER" & wait`, "hold")
+			cmd := syncGitCommand(ctx, "", "-c", `alias.hold=!sh -c "$ORGIT_TEST_HELPER" & wait`, "hold")
 			cmd.Env = append(cmd.Env, "ORGIT_TEST_HELPER="+test.trap+"\necho ready >&3\nexec sleep 60")
 
 			// A private descriptor stays open for the lifetime of the helper,
@@ -75,7 +109,7 @@ func TestCancelSyncCommandStopsHelpers(t *testing.T) {
 func TestSyncCommandHasNoControllingTerminal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	cmd := syncGitCommand(ctx, "-c", `alias.checktty=!if (exec </dev/tty) 2>/dev/null; then exit 1; fi`, "checktty")
+	cmd := syncGitCommand(ctx, "", "-c", `alias.checktty=!if (exec </dev/tty) 2>/dev/null; then exit 1; fi`, "checktty")
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("sync command could open the terminal: %v", err)
 	}
@@ -91,8 +125,8 @@ func TestSyncReportsGitCredentialError(t *testing.T) {
 	defer cancel()
 	c := getCmdContext{
 		workingDir: t.TempDir(),
-		gitCommand: func(args ...string) *exec.Cmd {
-			cmd := syncGitCommand(ctx, args...)
+		gitCommand: func(dir string, args ...string) *exec.Cmd {
+			cmd := syncGitCommand(ctx, dir, args...)
 			cmd.Stdin = strings.NewReader("protocol=https\nhost=example.invalid\n\n")
 			return cmd
 		},

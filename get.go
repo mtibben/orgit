@@ -133,8 +133,8 @@ func getJSON(ctx context.Context, out io.Writer, args []string, update bool) err
 		dir := getLocalDir(repo)
 		result := jsonRepository{Path: workspaceRelative(dir), jsonCheckout: &jsonCheckout{RequestedRef: ref}}
 		c := getCmdContext{
-			gitCommand: func(args ...string) *exec.Cmd {
-				return nonInteractiveGitCommand(ctx, args...)
+			gitCommand: func(dir string, args ...string) *exec.Cmd {
+				return nonInteractiveGitCommand(ctx, dir, args...)
 			},
 			workingDir: dir,
 			stdout:     io.Discard,
@@ -173,7 +173,7 @@ func (c *getCmdContext) recordCheckout() {
 }
 
 type getCmdContext struct {
-	gitCommand  func(...string) *exec.Cmd
+	gitCommand  func(dir string, args ...string) *exec.Cmd
 	workingDir  string
 	stdout      io.Writer
 	stderr      io.Writer

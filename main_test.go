@@ -4,10 +4,27 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestMain(m *testing.M) {
+	// Run the test binary as a credential helper or a Git hook. A shell
+	// script would correct a stale PWD before the hook could observe it.
+	if mode := os.Getenv("ORGIT_TEST_AUTH_HELPER"); mode != "" {
+		os.Exit(runAuthHelper(mode))
+	}
+	if output := os.Getenv("ORGIT_TEST_CHECKOUT_ENV"); output != "" {
+		env := os.Getenv("PWD") + "\n" + os.Getenv("GIT_TERMINAL_PROMPT")
+		if err := os.WriteFile(output, []byte(env), 0600); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 func TestCommandFailures(t *testing.T) {
 	defer func(level string) { logLevelFlag = level }(logLevelFlag)

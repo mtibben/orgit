@@ -21,15 +21,15 @@ func TestReleaseSubmodulesStopOnFailure(t *testing.T) {
 			writeFile(t, filepath.Join(dir, ".gitmodules"), "")
 			c := testGetContext(dir)
 			failed := false
-			c.gitCommand = func(args ...string) *exec.Cmd {
+			c.gitCommand = func(dir string, args ...string) *exec.Cmd {
 				if failed {
 					t.Fatalf("unexpected Git command after %s failed: %v", stage, args)
 				}
 				if slices.Contains(args, stage) {
 					failed = true
-					return newGitCommand("rev-parse", "--verify", "--quiet", "refs/heads/missing")
+					return newGitCommand(dir, "rev-parse", "--verify", "--quiet", "refs/heads/missing")
 				}
-				return newGitCommand(args...)
+				return newGitCommand(dir, args...)
 			}
 			if err := c.updateReleaseSubmodules(); !failed || !gitExitedWith(err, 1) {
 				t.Fatalf("expected Git error from %s, got %v", stage, err)
@@ -272,11 +272,11 @@ func TestLatestOnlyResolvesExplicitGetRequests(t *testing.T) {
 	remote := localRemote(t, repo.String())
 	git(t, remote, "branch", "latest")
 	c := testGetContext(getLocalDir(repo))
-	c.gitCommand = func(args ...string) *exec.Cmd {
+	c.gitCommand = func(dir string, args ...string) *exec.Cmd {
 		if args[0] == "ls-remote" || args[0] == "for-each-ref" {
 			t.Fatalf("unexpected tag discovery: %v", args)
 		}
-		return newGitCommand(args...)
+		return newGitCommand(dir, args...)
 	}
 	if err := c.doGet(repo, "", false); err != nil {
 		t.Fatal(err)

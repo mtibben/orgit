@@ -5,25 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"regexp"
 	"strings"
 )
 
-func newGitCommand(args ...string) *exec.Cmd {
-	return exec.Command("git", args...)
-}
-
-func nonInteractiveGitCommand(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+func newGitCommand(dir string, args ...string) *exec.Cmd {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
 	return cmd
 }
 
-func (c *getCmdContext) command(args ...string) *exec.Cmd {
-	cmd := c.gitCommand(args...)
-	cmd.Dir = c.workingDir
+func nonInteractiveGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	// Environ derives PWD from Dir for Git and its hooks on Unix.
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Environ(), "GIT_TERMINAL_PROMPT=0")
 	return cmd
 }
 
@@ -48,7 +45,7 @@ func gitCommandLine(args []string) string {
 
 func (c *getCmdContext) gitOutput(args ...string) (string, error) {
 	// Keep trace lines and warnings out of refs and configuration values.
-	out, err := c.command(args...).Output()
+	out, err := c.gitCommand(c.workingDir, args...).Output()
 	if err != nil {
 		err = fmt.Errorf("error executing '%s' in directory '%s': %w", gitCommandLine(args), c.workingDir, err)
 	}
@@ -58,7 +55,7 @@ func (c *getCmdContext) gitOutput(args ...string) (string, error) {
 // Forward release lookup diagnostics separately from the ref records.
 // Avoid reporting the remote URL in errors from ls-remote.
 func (c *getCmdContext) refOutput(args ...string) (string, error) {
-	cmd := c.command(args...)
+	cmd := c.gitCommand(c.workingDir, args...)
 	cmd.Stderr = c.stderr
 	out, err := cmd.Output()
 	return strings.TrimSpace(string(out)), err
@@ -89,7 +86,7 @@ func (c *getCmdContext) runGit(args ...string) error {
 	if c.cmdEchoFunc != nil {
 		c.cmdEchoFunc(args, c.workingDir)
 	}
-	cmd := c.command(args...)
+	cmd := c.gitCommand(c.workingDir, args...)
 	cmd.Stdout = c.stdout
 	cmd.Stderr = c.stderr
 	var diagnostics gitErrorOutput

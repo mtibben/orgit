@@ -108,9 +108,9 @@ func TestDefaultBranchDiscovery(t *testing.T) {
 	}
 	dir := getLocalDir(repo)
 	// Trace only orgit's Git commands, keeping the fixture checks independent.
-	c := getCmdContext{workingDir: dir, gitCommand: func(args ...string) *exec.Cmd {
-		cmd := newGitCommand(args...)
-		cmd.Env = append(os.Environ(), "GIT_TRACE=1")
+	c := getCmdContext{workingDir: dir, gitCommand: func(dir string, args ...string) *exec.Cmd {
+		cmd := newGitCommand(dir, args...)
+		cmd.Env = append(cmd.Environ(), "GIT_TRACE=1")
 		return cmd
 	}}
 
@@ -181,8 +181,8 @@ func TestUpdateUnbornBranchWithoutDiagnostics(t *testing.T) {
 	}
 	c := testGetContext(getLocalDir(repo))
 	// Git's human-readable diagnostics may be translated or unavailable.
-	c.gitCommand = func(args ...string) *exec.Cmd {
-		cmd := newGitCommand(args...)
+	c.gitCommand = func(dir string, args ...string) *exec.Cmd {
+		cmd := newGitCommand(dir, args...)
 		cmd.Stderr = io.Discard
 		return cmd
 	}
@@ -202,11 +202,11 @@ func TestUpdateUnresolvedHeadWithExistingBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := testGetContext(getLocalDir(repo))
-	c.gitCommand = func(args ...string) *exec.Cmd {
+	c.gitCommand = func(dir string, args ...string) *exec.Cmd {
 		if args[0] == "rev-parse" {
-			return newGitCommand("rev-parse", "--verify", "--quiet", "refs/heads/missing")
+			return newGitCommand(dir, "rev-parse", "--verify", "--quiet", "refs/heads/missing")
 		}
-		return newGitCommand(args...)
+		return newGitCommand(dir, args...)
 	}
 	// An unresolved HEAD alone doesn't prove the branch is unborn.
 	var exitErr *exec.ExitError
@@ -239,17 +239,17 @@ func TestUpdateStopsOnHeadInspectionFailure(t *testing.T) {
 			}
 			c := testGetContext(dir)
 			checkedOut := false
-			c.gitCommand = func(args ...string) *exec.Cmd {
+			c.gitCommand = func(dir string, args ...string) *exec.Cmd {
 				if args[0] == "checkout" {
 					checkedOut = true
 				}
 				if checkedOut == tc.afterCheckout && args[0] == "rev-parse" {
-					return newGitCommand("rev-parse", "--verify", "refs/heads/missing")
+					return newGitCommand(dir, "rev-parse", "--verify", "refs/heads/missing")
 				}
 				if args[0] == "merge" || args[0] == "ls-remote" {
 					t.Errorf("unexpected command after failed HEAD check: %v", args)
 				}
-				return newGitCommand(args...)
+				return newGitCommand(dir, args...)
 			}
 			err := c.doGet(repo, tc.ref, true)
 			var exitErr *exec.ExitError
@@ -390,11 +390,11 @@ func TestGitCheckoutWithoutShell(t *testing.T) {
 	ctx := context.Background()
 	for _, tt := range []struct {
 		name    string
-		command func(...string) *exec.Cmd
+		command func(dir string, args ...string) *exec.Cmd
 	}{
 		{"get", newGitCommand},
-		{"json", func(args ...string) *exec.Cmd { return nonInteractiveGitCommand(ctx, args...) }},
-		{"sync", func(args ...string) *exec.Cmd { return syncGitCommand(ctx, args...) }},
+		{"json", func(dir string, args ...string) *exec.Cmd { return nonInteractiveGitCommand(ctx, dir, args...) }},
+		{"sync", func(dir string, args ...string) *exec.Cmd { return syncGitCommand(ctx, dir, args...) }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			git(t, dir, "checkout", "trunk")
