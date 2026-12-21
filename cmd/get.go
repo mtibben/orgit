@@ -152,7 +152,8 @@ If the worktree has been modified, the changes are stashed.
 
 Arguments:
   PROJECT_URL  URL of the gitlab or github project, or a relative path to a project in the default directory
-  COMMIT       The ref name or hash to checkout. Defaults to the remote HEAD.
+  COMMIT       A ref, commit hash, or latest for the highest stable SemVer tag.
+               Defaults to the remote HEAD. Use --update for an existing checkout.
 `,
 		Args: cobra.MinimumNArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
@@ -195,7 +196,8 @@ type getCmdContext struct {
 }
 
 func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update bool) error {
-	if dirExists(c.WorkingDir) {
+	existing := dirExists(c.WorkingDir)
+	if existing {
 		if !isGitRepo(c.WorkingDir) {
 			return fmt.Errorf("'%s' already exists but is not a git repository", c.WorkingDir)
 		}
@@ -203,6 +205,15 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 			return nil
 		}
 		fmt.Fprintf(os.Stderr, "In '%s'\n", c.WorkingDir)
+	}
+
+	// Only get treats @latest specially. Sync can have a default branch
+	// literally named "latest".
+	if branchOrCommit == "latest" {
+		if err := c.getLatest(gitUrl, existing); err != nil {
+			return err
+		}
+	} else if existing {
 		if err := c.doUpdate(gitUrl, branchOrCommit); err != nil {
 			if errors.Is(err, errNoCommits) {
 				return nil
@@ -289,10 +300,6 @@ func (c *getCmdContext) fixRemoteConfig(gitUrl *url.URL) error {
 	return nil
 }
 
-func (c *getCmdContext) isLocked() bool {
-	return fileExists(filepath.Join(c.WorkingDir, ".git", "index.lock"))
-}
-
 func (c *getCmdContext) stash() error {
 	err := c.echoEval(`git stash push --include-untracked --message "orgit"`)
 	if err != nil {
@@ -318,11 +325,18 @@ func (c *getCmdContext) checkout(ref string) error {
 	return c.echoEvalf(`git checkout %s --`, shellArg(ref))
 }
 
-func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
-	if c.isLocked() {
+func (c *getCmdContext) checkUpdateLock() error {
+	if fileExists(filepath.Join(c.WorkingDir, ".git", "index.lock")) {
 		return fmt.Errorf("can't update '%s', another git process seems to be running in this repository: .git/index.lock exists", c.WorkingDir)
 	}
 
+	return nil
+}
+
+func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
+	if err := c.checkUpdateLock(); err != nil {
+		return err
+	}
 	err := c.fixRemoteConfig(gitUrl)
 	if err != nil {
 		return fmt.Errorf("error fixing remote config: %w", err)
@@ -378,21 +392,21 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 	return nil
 }
 
-func (c *getCmdContext) doClone(gitUrl, branchOrCommit string) error {
+func (c *getCmdContext) cloneRepo(gitUrl, options string) error {
 	clone := *c
 	clone.WorkingDir = ""
-
-	cloneCmd := "git clone --recursive"
-	if branchOrCommit != "" {
-		cloneCmd = "git clone --no-recurse-submodules"
-	}
-	err := clone.echoEvalf(`%s -- %s %s`, cloneCmd, shellArg(gitUrl), shellArg(c.WorkingDir))
-	if err != nil {
+	if err := clone.echoEvalf("git clone %s -- %s %s", options, shellArg(gitUrl), shellArg(c.WorkingDir)); err != nil {
 		return fmt.Errorf("error cloning '%s' into '%s': %w", gitUrl, c.WorkingDir, err)
 	}
-	if branchOrCommit != "" {
-		return c.checkout(branchOrCommit)
-	}
-
 	return nil
+}
+
+func (c *getCmdContext) doClone(gitUrl, branchOrCommit string) error {
+	if branchOrCommit == "" {
+		return c.cloneRepo(gitUrl, "--recursive")
+	}
+	if err := c.cloneRepo(gitUrl, "--no-recurse-submodules"); err != nil {
+		return err
+	}
+	return c.checkout(branchOrCommit)
 }
