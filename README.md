@@ -138,11 +138,13 @@ With `--tree --full-path`, the absolute workspace path appears once at the top. 
 
 If the API rejects a token, sync reports the error without switching accounts. Authenticated GitLab sync keeps the existing minimum Developer access requirement.
 
-GitLab environment tokens apply to `gitlab.com` by default. For a self-hosted instance, add its hostname to `GITLAB_HOSTS`. If using an environment token, also set `GITLAB_HOST` to the single host that owns it. For example, with `GITLAB_TOKEN` supplied by your CI secret store, run
+GitLab environment tokens apply to `gitlab.com` by default. For a self-hosted instance, add its hostname to `GITLAB_HOSTS` and set `GITLAB_HOST` to the server that owns the token. With `GITLAB_TOKEN` supplied by your CI secret store, run
 
 ```shell
 GITLAB_HOSTS=git.example.org GITLAB_HOST=git.example.org orgit sync git.example.org/team
 ```
+
+orgit also recognizes `GITLAB_URI` and `GL_HOST`. Each setting accepts a hostname or HTTPS URL, including an optional port. If the settings conflict, are invalid, or identify a different server, orgit skips the environment token and checks the next credential source.
 
 To use `~/.netrc`, put the API token in the password field for the relevant host.
 

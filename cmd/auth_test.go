@@ -3,9 +3,12 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +21,7 @@ import (
 func authHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
-	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "GLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "GITLAB_HOST"} {
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "GLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "GITLAB_HOST", "GITLAB_URI", "GL_HOST"} {
 		t.Setenv(key, "")
 	}
 	t.Setenv("HOME", home)
@@ -27,19 +30,85 @@ func authHome(t *testing.T) string {
 	return home
 }
 
-func authHelper(t *testing.T, name, body string) {
+// Run the test binary as a real credential helper so lookup, argument passing
+// and process cancellation work the same way on Windows and Unix.
+func TestMain(m *testing.M) {
+	if mode := os.Getenv("ORGIT_TEST_AUTH_HELPER"); mode != "" {
+		os.Exit(runAuthHelper(mode))
+	}
+	os.Exit(m.Run())
+}
+
+func runAuthHelper(mode string) int {
+	switch mode {
+	case "github":
+		if strings.Join(os.Args[1:], " ") != "auth token --hostname github.com" {
+			return 2
+		}
+		f, err := os.OpenFile(filepath.Join(os.Getenv("HOME"), "calls"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return 2
+		}
+		defer f.Close()
+		fmt.Fprintln(f, "lookup")
+		fmt.Println("test-token")
+		return 0
+	case "gitlab":
+		if strings.Join(os.Args[1:], " ") != "auth git-credential get" {
+			return 2
+		}
+		for _, key := range []string{"GITLAB_TOKEN", "GLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN", "GITLAB_URI", "GL_HOST"} {
+			if os.Getenv(key) != "" {
+				return 2
+			}
+		}
+		input, err := io.ReadAll(os.Stdin)
+		if err != nil || os.Getenv("GITLAB_HOST") != "git.example.org:8443" || string(input) != "protocol=https\nhost=git.example.org:8443\n\n" {
+			return 2
+		}
+		fmt.Print("username=example\npassword=custom=token\n\n")
+		return 0
+	case "wait":
+		time.Sleep(30 * time.Second)
+	case "missing", "failure":
+		fmt.Println("secret-output")
+		fmt.Fprintln(os.Stderr, "secret-diagnostic")
+		if mode == "missing" {
+			return 1
+		}
+	}
+	return 2
+}
+
+func authHelper(t *testing.T, name, mode string) {
 	t.Helper()
-	home := os.Getenv("HOME")
-	t.Setenv("PATH", home+":/bin:/usr/bin")
-	if err := os.WriteFile(filepath.Join(home, name), []byte("#!/usr/bin/env bash\n"+body), 0700); err != nil {
+	t.Setenv("ORGIT_TEST_AUTH_HELPER", mode)
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(os.Getenv("HOME"), name)
+	// Windows locks running executables. Give its helper a separate file
+	// so the test can remove it while the main process is still running.
+	if runtime.GOOS != "windows" && os.Link(exe, dest) == nil {
+		return
+	}
+	data, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dest, data, 0700); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestAPITokenPrecedence(t *testing.T) {
 	home := authHome(t)
-	authHelper(t, "gh", "exit 2")
-	authHelper(t, "glab", "exit 2")
+	authHelper(t, "gh", "failure")
+	authHelper(t, "glab", "failure")
 	writeFile(t, filepath.Join(home, ".netrc"), `machine api.github.com login user password github-file
 machine gitlab.com login user password gitlab-file
 machine git.example.org login user password custom-file
@@ -71,20 +140,48 @@ machine git.example.org login user password custom-file
 	check("gitlab.com", "gitlab-file")
 }
 
+func TestGitlabEnvironmentTokenScope(t *testing.T) {
+	home := authHome(t)
+	t.Setenv("GITLAB_TOKEN", "env-token")
+	writeFile(t, filepath.Join(home, ".netrc"), "machine gitlab.com login user password public-file\n")
+	for _, tc := range []struct {
+		name, host, uri, alias, request, want string
+	}{
+		{"default", "", "", "", "gitlab.com", "env-token"},
+		{"private URI excludes public service", "", "https://git.example.org", "", "gitlab.com", "public-file"},
+		{"private URI", "", "https://git.example.org/", "", "git.example.org", "env-token"},
+		{"host URL", "https://git.example.org:8443", "", "", "git.example.org:8443", "env-token"},
+		{"port mismatch", "", "https://git.example.org:8443", "", "git.example.org", ""},
+		{"equivalent targets", "git.example.org", "https://GIT.EXAMPLE.ORG:443/", "", "git.example.org", "env-token"},
+		{"conflict public", "gitlab.com", "git.example.org", "", "gitlab.com", "public-file"},
+		{"conflict private", "gitlab.com", "git.example.org", "", "git.example.org", ""},
+		{"alias", "", "", "git.example.org", "git.example.org", "env-token"},
+		{"alias conflict", "gitlab.com", "", "git.example.org", "gitlab.com", "public-file"},
+		{"invalid URI", "", "https://", "", "gitlab.com", "public-file"},
+		{"plaintext URI", "", "http://gitlab.com", "", "gitlab.com", "public-file"},
+		{"embedded credentials", "", "https://user@gitlab.com", "", "gitlab.com", "public-file"},
+		{"unexpected path", "", "https://gitlab.com/team", "", "gitlab.com", "public-file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GITLAB_HOST", tc.host)
+			t.Setenv("GITLAB_URI", tc.uri)
+			t.Setenv("GL_HOST", tc.alias)
+			got, err := apiToken(context.Background(), tc.request)
+			if err != nil || got != tc.want {
+				t.Fatalf("wrong credential source for %s (error %v)", tc.request, err)
+			}
+		})
+	}
+}
+
 func TestGitlabCLIUsesOnlyRequestedHost(t *testing.T) {
 	authHome(t)
 	for _, key := range []string{"GITLAB_TOKEN", "GLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN"} {
 		t.Setenv(key, "other-host")
 	}
-	authHelper(t, "glab", `
-[[ "$*" == "auth git-credential get" ]] || exit 2
-[[ -z "$GITLAB_TOKEN$GLAB_TOKEN$GITLAB_ACCESS_TOKEN$OAUTH_TOKEN$CI_JOB_TOKEN" ]] || exit 2
-[[ "$GITLAB_HOST" == "git.example.org:8443" ]] || exit 2
-read -r protocol
-read -r host
-[[ "$protocol" == "protocol=https" && "$host" == "host=$GITLAB_HOST" ]] || exit 2
-printf 'username=example\npassword=custom=token\n\n'
-`)
+	t.Setenv("GITLAB_URI", "https://other.example.org")
+	t.Setenv("GL_HOST", "other.example.org")
+	authHelper(t, "glab", "gitlab")
 	got, err := apiToken(context.Background(), "git.example.org:8443")
 	if err != nil || got != "custom=token" {
 		t.Fatalf("did not resolve the host-specific credential: %v", err)
@@ -98,21 +195,21 @@ func TestAPIHelperFailure(t *testing.T) {
 			t.Fatalf("expected anonymous access without CLI for %s: %v", host, err)
 		}
 	}
-	for _, tc := range []struct {
-		status    string
-		wantError bool
-	}{{"1", false}, {"2", true}} {
-		authHelper(t, "gh", "echo secret-output; echo secret-diagnostic >&2; exit "+tc.status)
-		token, err := apiToken(context.Background(), "github.com")
-		if token != "" || (err != nil) != tc.wantError || (err != nil && strings.Contains(err.Error(), "secret")) {
-			t.Fatalf("unexpected result or leaked helper output for exit %s", tc.status)
-		}
+	for _, mode := range []string{"missing", "failure"} {
+		t.Run(mode, func(t *testing.T) {
+			authHome(t)
+			authHelper(t, "gh", mode)
+			token, err := apiToken(context.Background(), "github.com")
+			if token != "" || (err != nil) != (mode == "failure") || (err != nil && strings.Contains(err.Error(), "secret")) {
+				t.Fatal("unexpected result or leaked helper output")
+			}
+		})
 	}
 }
 
 func TestSyncCancelsCredentialLookup(t *testing.T) {
 	authHome(t)
-	authHelper(t, "gh", "exec sleep 30")
+	authHelper(t, "gh", "wait")
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	err := doSync(ctx, "github.com/team", false, false, false, false, NewProgressLogger("quiet"))
@@ -123,11 +220,7 @@ func TestSyncCancelsCredentialLookup(t *testing.T) {
 
 func TestGithubCLIOncePerSync(t *testing.T) {
 	home := authHome(t)
-	authHelper(t, "gh", `
-[[ "$*" == "auth token --hostname github.com" ]] || exit 2
-echo lookup >> "$HOME/calls"
-echo test-token
-`)
+	authHelper(t, "gh", "github")
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -251,6 +344,38 @@ func TestAPIRejectionDoesNotExposeTokenOrRetryAnonymously(t *testing.T) {
 				if err == nil || strings.Contains(err.Error(), token) {
 					t.Errorf("%T did not report rejection safely", provider)
 				}
+			}
+		})
+	}
+}
+
+func TestGithubRedactsSpecializedAPIErrors(t *testing.T) {
+	const token = "example-secret"
+	t.Setenv("GH_TOKEN", token)
+	for _, tc := range []struct {
+		name, header, value, body string
+		status                    int
+	}{
+		{"rate limit", "X-RateLimit-Remaining", "0", `{"message":"rejected example-secret"}`, http.StatusForbidden},
+		{"secondary rate limit", "", "", `{"message":"rejected example-secret","documentation_url":"https://docs.github.com/#secondary-rate-limits"}`, http.StatusForbidden},
+		{"two factor", "X-GitHub-OTP", "required; app", `{"message":"rejected example-secret"}`, http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = original })
+			http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("Authorization") != "Bearer "+token {
+					t.Error("unexpected anonymous request")
+				}
+				resp := apiResponse(tc.status, tc.body)
+				if tc.header != "" {
+					resp.Header.Set(tc.header, tc.value)
+				}
+				return resp, nil
+			})
+			err := NewGithubRepoProvider().ListRepos(context.Background(), "team", true, make(chan RemoteRepo))
+			if err == nil || strings.Contains(err.Error(), token) || !strings.Contains(err.Error(), "HTTP ") {
+				t.Fatal("expected an API error with status and no echoed token")
 			}
 		})
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,22 +28,41 @@ func apiToken(ctx context.Context, host string) (string, error) {
 		if token := firstToken("GH_TOKEN", "GITHUB_TOKEN"); token != "" {
 			return token, nil
 		}
-	} else {
-		// GITLAB_HOSTS lists known servers. Only one can own an env token.
-		target := os.Getenv("GITLAB_HOST")
-		if target == "" {
-			target = "gitlab.com"
-		}
-		if host == target {
-			if token := firstToken("GITLAB_TOKEN", "GLAB_TOKEN", "GITLAB_ACCESS_TOKEN"); token != "" {
-				return token, nil
-			}
+	} else if gitlabTokenAppliesTo(host) {
+		if token := firstToken("GITLAB_TOKEN", "GLAB_TOKEN", "GITLAB_ACCESS_TOKEN"); token != "" {
+			return token, nil
 		}
 	}
 	if token := getNetrcPasswordForMachine(machine); token != "" {
 		return token, nil
 	}
 	return cliToken(ctx, host)
+}
+
+// Every configured glab host alias must agree with the requested HTTPS
+// endpoint. Only an entirely unset target defaults to gitlab.com.
+func gitlabTokenAppliesTo(host string) bool {
+	host = strings.TrimSuffix(host, ":443")
+	configured := false
+	for _, key := range []string{"GITLAB_HOST", "GITLAB_URI", "GL_HOST"} {
+		raw := os.Getenv(key)
+		if raw == "" {
+			continue
+		}
+		configured = true
+		if !strings.Contains(raw, "://") {
+			raw = "https://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return false
+		}
+		if !strings.EqualFold(strings.TrimSuffix(u.Host, ":443"), host) {
+			return false
+		}
+	}
+	return configured || strings.EqualFold(host, "gitlab.com")
 }
 
 func getNetrcPasswordForMachine(machine string) string {
@@ -81,7 +101,8 @@ func cliToken(ctx context.Context, host string) (string, error) {
 		// stored in the keyring. Never inherit a token for another server.
 		cmd = exec.CommandContext(ctx, "glab", "auth", "git-credential", "get")
 		cmd.Stdin = strings.NewReader("protocol=https\nhost=" + host + "\n\n")
-		cmd.Env = append(os.Environ(), "GITLAB_HOST="+host, "GITLAB_TOKEN=", "GLAB_TOKEN=",
+		cmd.Env = append(os.Environ(), "GITLAB_HOST="+host, "GITLAB_URI=", "GL_HOST=",
+			"GITLAB_TOKEN=", "GLAB_TOKEN=",
 			"GITLAB_ACCESS_TOKEN=", "OAUTH_TOKEN=", "CI_JOB_TOKEN=", "GLAB_CHECK_UPDATE=false")
 	}
 	cmd.WaitDelay = time.Second

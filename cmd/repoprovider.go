@@ -25,20 +25,25 @@ var ErrRepoNotFound = errors.New("repo not found")
 var errInvalidRepoPath = errors.New("invalid repository path")
 var errRepoVisibilityUnknown = errors.New("anonymous API lookup cannot distinguish missing and private repositories")
 
-// Authentication failures can include server-supplied text that echoes credentials.
-func apiError(err error) error {
-	if err == nil {
-		return nil
+// GitHub uses different error types for rate limits and two-factor challenges.
+// The HTTP response is available independently of the SDK's error type.
+func githubAPIError(err error, resp *github.Response) error {
+	if resp == nil {
+		return err
 	}
-	var gh *github.ErrorResponse
+	return apiError(err, resp.Response)
+}
+
+func gitlabAPIError(err error) error {
 	var gl *gitlab.ErrorResponse
-	var resp *http.Response
-	switch {
-	case errors.As(err, &gh):
-		resp = gh.Response
-	case errors.As(err, &gl):
-		resp = gl.Response
+	if errors.As(err, &gl) {
+		return apiError(err, gl.Response)
 	}
+	return err
+}
+
+// Authentication failures can include server-supplied text that echoes credentials.
+func apiError(err error, resp *http.Response) error {
 	if resp == nil {
 		return err
 	}
@@ -165,7 +170,7 @@ func (gh GithubRepoProvider) GetRepo(ctx context.Context, repoPath string) (Remo
 			}
 			return RemoteRepo{}, ErrRepoNotFound
 		}
-		return RemoteRepo{}, fmt.Errorf("error getting repo %s/%s: %w", owner, repo, apiError(err))
+		return RemoteRepo{}, fmt.Errorf("error getting repo %s/%s: %w", owner, repo, githubAPIError(err, resp))
 	}
 
 	return githubRemoteRepo(r), nil
@@ -189,7 +194,7 @@ func (gh GithubRepoProvider) ListRepos(ctx context.Context, org string, includeA
 		return gh.ListReposByOrg(ctx, org, includeArchived, remoteRepoChan)
 	}
 	if resp == nil || resp.StatusCode != http.StatusNotFound {
-		return fmt.Errorf("couldn't look up GitHub organization %q: %w", org, apiError(err))
+		return fmt.Errorf("couldn't look up GitHub organization %q: %w", org, githubAPIError(err, resp))
 	}
 
 	return gh.ListReposByUser(ctx, org, includeArchived, remoteRepoChan)
@@ -211,7 +216,7 @@ func (gh GithubRepoProvider) ListReposByUser(ctx context.Context, org string, in
 		default:
 			repos, resp, err := gh.client.Repositories.ListByUser(ctx, org, opt)
 			if err != nil {
-				return fmt.Errorf("error listing repos for user %s: %w", org, apiError(err))
+				return fmt.Errorf("error listing repos for user %s: %w", org, githubAPIError(err, resp))
 			}
 
 			for _, repo := range repos {
@@ -249,7 +254,7 @@ func (gh GithubRepoProvider) ListReposByOrg(ctx context.Context, org string, inc
 		default:
 			repos, resp, err := gh.client.Repositories.ListByOrg(ctx, org, opt)
 			if err != nil {
-				return fmt.Errorf("error listing repos for org %s: %w", org, apiError(err))
+				return fmt.Errorf("error listing repos for org %s: %w", org, githubAPIError(err, resp))
 			}
 
 			for _, repo := range repos {
@@ -326,7 +331,7 @@ func (gl GitlabRepoProvider) ListRepos(ctx context.Context, org string, includeA
 	if errors.Is(err, errGitlabGroupNotFound) {
 		err = gl.ListReposByUser(ctx, gl.client, org, includeArchived, remoteRepoChan)
 	}
-	return apiError(err)
+	return gitlabAPIError(err)
 }
 
 func (gl GitlabRepoProvider) ListReposByOrg(ctx context.Context, client *gitlab.Client, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
@@ -390,7 +395,7 @@ func (gl GitlabRepoProvider) GetRepo(ctx context.Context, repoName string) (Remo
 		return RemoteRepo{}, ErrRepoNotFound
 	}
 	if err != nil {
-		return RemoteRepo{}, fmt.Errorf("error getting project %s: %w", repoName, apiError(err))
+		return RemoteRepo{}, fmt.Errorf("error getting project %s: %w", repoName, gitlabAPIError(err))
 	}
 
 	return RemoteRepo{
