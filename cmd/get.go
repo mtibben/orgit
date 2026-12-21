@@ -198,12 +198,20 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 		if !isGitRepo(c.WorkingDir) {
 			return fmt.Errorf("'%s' already exists but is not a git repository", c.WorkingDir)
 		}
-		if update {
-			fmt.Fprintf(os.Stderr, "In '%s'\n", c.WorkingDir)
-			return c.doUpdate(gitUrl, branchOrCommit)
+		if !update {
+			return nil
 		}
-	} else {
-		return c.doClone(gitUrl.String(), branchOrCommit)
+		fmt.Fprintf(os.Stderr, "In '%s'\n", c.WorkingDir)
+		if err := c.doUpdate(gitUrl, branchOrCommit); err != nil {
+			return err
+		}
+	} else if err := c.doClone(gitUrl.String(), branchOrCommit); err != nil {
+		return err
+	}
+	// Only the requested revision determines which submodules to initialize
+	// and which commits they should use.
+	if branchOrCommit != "" {
+		return c.echoEval("git submodule update --init --recursive")
 	}
 	return nil
 }
@@ -370,7 +378,11 @@ func (c *getCmdContext) doClone(gitUrl, branchOrCommit string) error {
 	clone := *c
 	clone.WorkingDir = ""
 
-	err := clone.echoEvalf(`git clone --recursive -- %s %s`, shellArg(gitUrl), shellArg(c.WorkingDir))
+	cloneCmd := "git clone --recursive"
+	if branchOrCommit != "" {
+		cloneCmd = "git clone --no-recurse-submodules"
+	}
+	err := clone.echoEvalf(`%s -- %s %s`, cloneCmd, shellArg(gitUrl), shellArg(c.WorkingDir))
 	if err != nil {
 		return fmt.Errorf("error cloning '%s' into '%s': %w", gitUrl, c.WorkingDir, err)
 	}

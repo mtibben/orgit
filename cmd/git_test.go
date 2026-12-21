@@ -240,6 +240,75 @@ func TestGetChecksOutRefInClone(t *testing.T) {
 	}
 }
 
+func TestGetSubmodulesFollowRequestedRef(t *testing.T) {
+	gitWorkspace(t)
+	repo := mustParseGitRepo("https://git.example.org/team/project.git")
+	remote := localRemote(t, repo.String())
+	lib := localRemote(t, "https://git.example.org/team/lib.git")
+	first := git(t, lib, "rev-parse", "HEAD")
+	git(t, remote, "submodule", "add", lib, "lib")
+	git(t, remote, "commit", "-m", "pin first revision")
+	git(t, remote, "tag", "v1")
+	pinned := git(t, remote, "rev-parse", "HEAD")
+
+	writeFile(t, filepath.Join(lib, "tracked"), "new revision")
+	git(t, lib, "commit", "-am", "advance library")
+	latest := git(t, lib, "rev-parse", "HEAD")
+	git(t, remote, "submodule", "update", "--remote")
+	git(t, remote, "commit", "-am", "advance library pin")
+
+	for _, tc := range []struct {
+		name, ref, want string
+		update          bool
+	}{
+		{"default", "", latest, false},
+		{"tag", "v1", first, false},
+		{"update to commit", pinned, first, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "project")
+			c := getCmdContext{WorkingDir: dest, shellCommand: newShellCmd, CmdEchoFunc: func(string, string) {}, Stderr: io.Discard}
+			if tc.update {
+				if err := c.doGet(repo, "", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := c.doGet(repo, tc.ref, tc.update); err != nil {
+				t.Fatal(err)
+			}
+			if got := git(t, filepath.Join(dest, "lib"), "rev-parse", "HEAD"); got != tc.want {
+				t.Errorf("submodule HEAD = %s, want %s", got, tc.want)
+			}
+			if status := git(t, dest, "status", "--porcelain"); status != "" {
+				t.Errorf("dirty checkout: %s", status)
+			}
+		})
+	}
+
+	// The default branch now has a dependency unavailable to this user.
+	// A clone of v1 should never try to initialize it.
+	git(t, remote, "submodule", "set-url", "lib", "https://git.example.org/team/unavailable.git")
+	git(t, remote, "commit", "-am", "change library URL")
+	git(t, remote, "tag", "unavailable")
+	for _, ref := range []string{"v1", "unavailable"} {
+		t.Run("unavailable default/"+ref, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "project")
+			c := getCmdContext{WorkingDir: dest, shellCommand: newShellCmd, CmdEchoFunc: func(string, string) {}, Stderr: io.Discard}
+			err := c.doGet(repo, ref, false)
+			if ref == "unavailable" {
+				if err == nil || !strings.Contains(err.Error(), "submodule update") {
+					t.Fatalf("expected submodule update failure, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkFile(t, filepath.Join(dest, "lib/tracked"), "original")
+		})
+	}
+}
+
 func TestGetUpdateToTagSkipsUpstreamMerge(t *testing.T) {
 	gitWorkspace(t)
 	repo := mustParseGitRepo("https://git.example.org/team/project.git")

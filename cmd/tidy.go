@@ -116,6 +116,11 @@ func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider 
 		}
 
 		target, err := lookupMove(ctx, provider, name)
+		if errors.Is(err, errRepoVisibilityUnknown) {
+			logger.Info(fmt.Sprintf("Keeping %q: %v", name, errRepoVisibilityUnknown))
+			keep.protect(name)
+			return fs.SkipDir
+		}
 		if errors.Is(err, errInvalidRepoPath) {
 			keep.protect(name)
 			return fs.SkipDir
@@ -214,14 +219,27 @@ func (move workspaceMove) checkDestination() error {
 	if err := checkWorkspacePath(move.to); err != nil {
 		return err
 	}
-	_, err := os.Lstat(filepath.Join(getWorkspaceDir(), move.to))
-	if err == nil {
-		return fmt.Errorf("cannot move %q: %q already exists", move.from, move.to)
+	dst, err := os.Lstat(filepath.Join(getWorkspaceDir(), move.to))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
-	if !errors.Is(err, fs.ErrNotExist) {
+	if err != nil {
 		return err
 	}
-	return nil
+	if move.isCaseOnlyRename(dst) {
+		return nil
+	}
+	return fmt.Errorf("cannot move %q: %q already exists", move.from, move.to)
+}
+
+// On case-insensitive volumes the new spelling already resolves to the source.
+// Let Rename update the directory entry only when both paths name that checkout.
+func (move workspaceMove) isCaseOnlyRename(dst fs.FileInfo) bool {
+	if !dst.IsDir() || move.from == move.to || !strings.EqualFold(move.from, move.to) {
+		return false
+	}
+	src, err := os.Lstat(filepath.Join(getWorkspaceDir(), move.from))
+	return err == nil && os.SameFile(src, dst)
 }
 
 // A symlink below the workspace can redirect a walk or move outside it.

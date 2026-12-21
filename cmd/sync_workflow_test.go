@@ -171,7 +171,7 @@ func TestTidyGitHubLookups(t *testing.T) {
 			t.Errorf("unexpected lookup %s", r.URL.Path)
 			return apiResponse(http.StatusOK, `{"clone_url":"https://github.com/vendor/lib.git"}`), nil
 		}
-	})})
+	})}).WithAuthToken("test-token")
 	useProvider(t, gh)
 	team := filepath.Join(w, "github.com/team")
 	for _, name := range []string{"removed", "transferred", "vendor/lib"} {
@@ -189,6 +189,81 @@ func TestTidyGitHubLookups(t *testing.T) {
 	checkFile(t, filepath.Join(w, "github.com/other/transferred/notes"), "transferred")
 	checkFile(t, filepath.Join(team, "vendor/lib/notes"), "vendor/lib")
 	checkAbsent(t, filepath.Join(w, "github.com/vendor"))
+}
+
+func TestTidyPreservesPrivateCheckoutOnAnonymousGitHubLookup(t *testing.T) {
+	w := gitWorkspace(t)
+	localRemote(t, "https://github.com/team/public.git")
+	gh := NewGithubRepoProvider()
+	gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/orgs/team":
+			return apiResponse(http.StatusOK, "{}"), nil
+		case "/orgs/team/repos":
+			return apiResponse(http.StatusOK, `[{"clone_url":"https://github.com/team/public.git"}]`), nil
+		case "/repos/team/private":
+			return apiResponse(http.StatusNotFound, "{}"), nil
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			return apiResponse(http.StatusBadRequest, "{}"), nil
+		}
+	})})
+	useProvider(t, gh)
+	team := filepath.Join(w, "github.com/team")
+	private := filepath.Join(team, "private")
+	git(t, w, "init", private)
+	writeFile(t, filepath.Join(private, "notes"), "local changes")
+	writeFile(t, filepath.Join(team, "loose"), "loose file")
+	if err := doSync(context.Background(), "github.com/team", true, false, false, true, NewProgressLogger("quiet")); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, filepath.Join(private, "notes"), "local changes")
+	checkAbsent(t, filepath.Join(w, ".trash/github.com/team/private"))
+	checkFile(t, filepath.Join(team, "public/tracked"), "original")
+	checkFile(t, filepath.Join(w, ".trash/github.com/team/loose"), "loose file")
+}
+
+func TestTidyCaseOnlyRename(t *testing.T) {
+	w := gitWorkspace(t)
+	old, current := remoteRepo("project"), remoteRepo("Project")
+	provider := useWorkspaceProvider(t, current)
+	provider.renamed = map[string]RemoteRepo{old.RepoName.Path: current}
+	src, dst := old.RepoName.LocalPathAbsolute(), current.RepoName.LocalPathAbsolute()
+	git(t, w, "init", src)
+	writeFile(t, filepath.Join(src, "notes"), "local changes")
+	if err := doSync(context.Background(), "git.example.org/team", true, false, false, true, NewProgressLogger("quiet")); err != nil {
+		t.Fatal(err)
+	}
+	// Stat of either spelling succeeds on a case-insensitive volume.
+	entries, err := os.ReadDir(filepath.Dir(dst))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "Project" {
+		t.Errorf("expected only Project, got %v", entries)
+	}
+	checkFile(t, filepath.Join(dst, "notes"), "local changes")
+	checkAbsent(t, filepath.Join(w, ".trash"))
+}
+
+func TestTidyCaseOnlyRenameRequiresSameDirectory(t *testing.T) {
+	w := t.TempDir()
+	t.Setenv("ORGIT_WORKSPACE", w)
+	move := workspaceMove{from: "team/project", to: "team/Project"}
+	src := filepath.Join(w, move.from)
+	if err := os.MkdirAll(src, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise both filesystem behaviors regardless of the host's case rules.
+	for _, dir := range []string{src, t.TempDir()} {
+		dst, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := move.isCaseOnlyRename(dst), dir == src; got != want {
+			t.Errorf("isCaseOnlyRename(%s) = %v, want %v", dir, got, want)
+		}
+	}
 }
 
 func TestSyncProtectsMainCheckoutWithLinkedWorktrees(t *testing.T) {

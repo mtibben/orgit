@@ -32,6 +32,8 @@ With `orgit sync --tidy`, orgit checks for renamed repositories before cloning s
 
 Tidy leaves nested GitHub checkouts outside the usual `github.com/owner/repo` layout in place. Sync refuses to move or archive a main checkout with linked worktrees because moving it would break their Git links. Use `git worktree list` in the main checkout to see which worktrees are registered.
 
+GitHub can return 404 for a private repository even when Git can fetch it over SSH. Tidy keeps the checkout if the API lookup was anonymous. With an API token, tidy treats a 404 as a missing repository, so make sure the token can see all your private repositories before running `--tidy`.
+
 ## Installing
 
 Either

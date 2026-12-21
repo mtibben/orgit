@@ -25,6 +25,7 @@ var KnownGitProviders = []RepoProvider{
 
 var ErrRepoNotFound = errors.New("repo not found")
 var errInvalidRepoPath = errors.New("invalid repository path")
+var errRepoVisibilityUnknown = errors.New("anonymous GitHub lookup cannot distinguish missing and private repositories")
 
 func init() {
 	glabHosts := strings.Split(os.Getenv("GITLAB_HOSTS"), ",")
@@ -106,6 +107,10 @@ func (gh GithubRepoProvider) GetRepo(ctx context.Context, repoPath string) (Remo
 	r, resp, err := gh.getClient(ctx).Repositories.Get(ctx, owner, repo)
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			// Git may have access over SSH even when the API request was anonymous.
+			if resp.Request == nil || resp.Request.Header.Get("Authorization") == "" {
+				return RemoteRepo{}, errRepoVisibilityUnknown
+			}
 			return RemoteRepo{}, ErrRepoNotFound
 		}
 		return RemoteRepo{}, fmt.Errorf("error getting repo %s/%s: %w", owner, repo, err)

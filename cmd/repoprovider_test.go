@@ -16,7 +16,13 @@ import (
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := f(r)
+	if resp != nil {
+		resp.Request = r
+	}
+	return resp, err
+}
 
 func TestGitlabAPIHost(t *testing.T) {
 	client, err := NewGitlabRepoProvider("git.example.org").getClient()
@@ -165,7 +171,7 @@ func TestGitHubLookupErrors(t *testing.T) {
 			gh := NewGithubRepoProvider()
 			gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				return apiResponse(status, "{}"), nil
-			})})
+			})}).WithAuthToken("test-token")
 			_, err := gh.GetRepo(context.Background(), "team/project")
 			if status == http.StatusNotFound {
 				if !errors.Is(err, ErrRepoNotFound) {
