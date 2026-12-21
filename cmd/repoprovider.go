@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -122,9 +123,12 @@ func githubRemoteRepo(repo *github.Repository) RemoteRepo {
 
 func (gh GithubRepoProvider) ListRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
 	client := gh.getClient(ctx)
-	_, _, err := client.Organizations.Get(ctx, org)
+	_, resp, err := client.Organizations.Get(ctx, org)
 	if err == nil {
 		return gh.ListReposByOrg(ctx, org, includeArchived, remoteRepoChan)
+	}
+	if resp == nil || resp.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("couldn't look up GitHub organization %q: %w", org, err)
 	}
 
 	return gh.ListReposByUser(ctx, org, includeArchived, remoteRepoChan)
@@ -252,6 +256,8 @@ func (gl GitlabRepoProvider) getClient() (*gitlab.Client, error) {
 	return client, nil
 }
 
+var errGitlabGroupNotFound = errors.New("GitLab group not found")
+
 func (gl GitlabRepoProvider) ListRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
 	client, err := gl.getClient()
 	if err != nil {
@@ -259,7 +265,7 @@ func (gl GitlabRepoProvider) ListRepos(ctx context.Context, org string, includeA
 	}
 
 	err = gl.ListReposByOrg(ctx, client, org, includeArchived, remoteRepoChan)
-	if errors.Is(err, gitlab.ErrNotFound) {
+	if errors.Is(err, errGitlabGroupNotFound) {
 		return gl.ListReposByUser(ctx, client, org, includeArchived, remoteRepoChan)
 	}
 
@@ -278,7 +284,12 @@ func (gl GitlabRepoProvider) ListReposByOrg(ctx context.Context, client *gitlab.
 
 	return listGitlabProjects(ctx, remoteRepoChan, func(page int) ([]*gitlab.Project, *gitlab.Response, error) {
 		opt.Page = page
-		return client.Groups.ListGroupProjects(org, &opt, gitlab.WithContext(ctx))
+		projects, resp, err := client.Groups.ListGroupProjects(org, &opt, gitlab.WithContext(ctx))
+		// A missing later page means we have an incomplete group listing.
+		if page == 1 && errors.Is(err, gitlab.ErrNotFound) {
+			return nil, nil, errGitlabGroupNotFound
+		}
+		return projects, resp, err
 	})
 }
 

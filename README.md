@@ -28,6 +28,8 @@ Note that `orgit` always uses:
  - `origin` as the default remote
  - `https` as the git transport. To use SSH instead, override the URL in your `.gitconfig` (see example below)
 
+With `orgit sync --tidy`, orgit checks for renamed repositories before cloning so local branches and stashes follow the checkout. It moves missing repositories and loose files to `$ORGIT_WORKSPACE/.trash` after a successful sync. An empty or fully ignored listing skips cleanup. If a move destination already exists, resolve the conflict and rerun sync.
+
 ## Installing
 
 Either
@@ -100,7 +102,7 @@ If you wish to use SSH transport instead of HTTPS, you can override the URL in y
  - ~fix error stats on graceful shutdown. Race condition, need to synchronise cancel and progress printer~
  - ~--tidy: - find directories not part of remote~
  - ~handle moved repos~
- - stage cloned repos so tidy can move existing repos
+ - ~reuse moved checkouts before cloning~ done
  - don't include skipped updates in stats
  - list --status --tree
  - oauth2 authentication

@@ -210,3 +210,44 @@ func TestGitlabUserFallbackAndLookup(t *testing.T) {
 		t.Errorf("missing repository returned %v, want ErrRepoNotFound", err)
 	}
 }
+
+func TestGitlabPartialGroupListingFails(t *testing.T) {
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/api/v4/groups/team/projects" {
+			t.Fatalf("unexpected fallback request %s", r.URL)
+		}
+		if r.URL.Query().Get("page") == "1" {
+			resp := apiResponse(http.StatusOK, `[{
+				"web_url":"https://git.example.org/team/first",
+				"http_url_to_repo":"https://git.example.org/team/first.git"
+			}]`)
+			resp.Header.Set("X-Next-Page", "2")
+			return resp, nil
+		}
+		return apiResponse(http.StatusNotFound, "{}"), nil
+	})
+	gl := NewGitlabRepoProvider("git.example.org")
+	client, err := gitlab.NewClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gl.client = client
+	repos := make(chan RemoteRepo, 1)
+	err = gl.ListRepos(context.Background(), "team", true, repos)
+	if !errors.Is(err, gitlab.ErrNotFound) || len(repos) != 1 {
+		t.Fatalf("expected a failed second page after one project, got %v and %d projects", err, len(repos))
+	}
+}
+
+func TestGitHubOrganizationLookupFailureStopsDiscovery(t *testing.T) {
+	gh := NewGithubRepoProvider()
+	gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/orgs/team" {
+			t.Fatalf("unexpected fallback request %s", r.URL)
+		}
+		return apiResponse(http.StatusForbidden, "{}"), nil
+	})})
+	if err := gh.ListRepos(context.Background(), "team", true, make(chan RemoteRepo)); err == nil {
+		t.Fatal("expected the permission error to stop discovery")
+	}
+}

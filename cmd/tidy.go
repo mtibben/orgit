@@ -1,0 +1,246 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	ignore "github.com/sabhiram/go-gitignore"
+)
+
+type workspaceMove struct {
+	from, to string // slash-separated paths relative to the workspace
+}
+
+type tidyPlan struct {
+	renames []workspaceMove
+	trash   []workspaceMove
+}
+
+// Repository roots are opaque to tidy. Their ancestors must stay in place,
+// but can contain other checkouts or loose files that need attention.
+type tidyPaths struct {
+	roots, parents map[string]bool
+}
+
+func (p tidyPaths) protect(name string) {
+	p.roots[name] = true
+	for dir := path.Dir(name); dir != "." && !p.parents[dir]; dir = path.Dir(dir) {
+		p.parents[dir] = true
+	}
+}
+
+func (p tidyPaths) contains(name string) bool {
+	for ; name != "."; name = path.Dir(name) {
+		if p.roots[name] {
+			return true
+		}
+	}
+	return false
+}
+
+func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider RepoProvider, ignored *ignore.GitIgnore, logger *ProgressLogger) (tidyPlan, error) {
+	var plan tidyPlan
+	root := group.String()
+	keep := tidyPaths{roots: make(map[string]bool), parents: make(map[string]bool)}
+	for _, repo := range repos {
+		keep.protect(repo.RepoName.String())
+	}
+	if !keep.parents[root] {
+		logger.Info(fmt.Sprintf("Skipping tidy: no repositories listed under %s", root))
+		return plan, nil
+	}
+
+	if err := checkWorkspacePath(root); err != nil {
+		return plan, err
+	}
+	workspace := os.DirFS(getWorkspaceDir())
+	if _, err := fs.Stat(workspace, root); errors.Is(err, fs.ErrNotExist) {
+		return plan, nil // first sync
+	} else if err != nil {
+		return plan, err
+	}
+
+	// Search even apparently obsolete subgroups for nested repositories.
+	// Delay deciding which directories can move until every lookup succeeds.
+	var candidates []string
+	err := fs.WalkDir(workspace, root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if entry.Type()&fs.ModeSymlink != 0 {
+			if keep.roots[name] || keep.parents[name] {
+				return fmt.Errorf("refusing to sync through symlink %q", name)
+			}
+			keep.protect(name)
+			return nil
+		}
+		if !entry.IsDir() {
+			if ignored.MatchesPath(name) {
+				keep.protect(name)
+			} else if name != root {
+				candidates = append(candidates, name)
+			}
+			return nil
+		}
+		if keep.roots[name] || ignored.MatchesPath(name+"/") || slices.Contains(ignoreDirs, entry.Name()) {
+			keep.protect(name)
+			return fs.SkipDir
+		}
+
+		info, err := os.Lstat(filepath.Join(getWorkspaceDir(), name, ".git"))
+		if errors.Is(err, fs.ErrNotExist) {
+			if name != root {
+				candidates = append(candidates, name)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if name == root || keep.parents[name] {
+			return fmt.Errorf("cannot tidy inside an existing repository at %q", name)
+		}
+		if !info.IsDir() {
+			// A linked worktree has a .git file. Moving it would break its links.
+			keep.protect(name)
+			return fs.SkipDir
+		}
+
+		target, err := lookupMove(ctx, provider, name)
+		if errors.Is(err, ErrRepoNotFound) {
+			candidates = append(candidates, name)
+			return fs.SkipDir
+		}
+		if err != nil {
+			return err
+		}
+		keep.protect(name)
+		if name != target && !ignored.MatchesPath(target+"/") {
+			keep.protect(target)
+			plan.renames = append(plan.renames, workspaceMove{name, target})
+		}
+		return fs.SkipDir
+	})
+	if err != nil {
+		return tidyPlan{}, fmt.Errorf("couldn't inspect %q: %w", root, err)
+	}
+
+	// WalkDir visits parents first. Move an obsolete subtree only once.
+	var last string
+	for _, name := range candidates {
+		if keep.parents[name] || keep.contains(name) || strings.HasPrefix(name, last+"/") {
+			continue
+		}
+		plan.trash = append(plan.trash, workspaceMove{name, path.Join(trashDir, name)})
+		last = name
+	}
+	return plan, plan.validate(ctx)
+}
+
+func lookupMove(ctx context.Context, provider RepoProvider, name string) (string, error) {
+	local, err := ParseRepoName(name)
+	if err != nil {
+		return "", err
+	}
+	remote, err := provider.GetRepo(ctx, local.Path)
+	if err != nil {
+		return "", fmt.Errorf("couldn't look up %q: %w", name, err)
+	}
+	target := remote.RepoName
+	if target.Host != local.Host || !fs.ValidPath(target.Path) || target.Path == "." {
+		return "", fmt.Errorf("invalid move destination for %q: %q", name, target)
+	}
+	return target.String(), nil
+}
+
+// Check the whole plan before moving the first checkout. An existing
+// destination or two old names for the same project require manual resolution.
+func (plan tidyPlan) validate(ctx context.Context) error {
+	claimed := make(map[string]string)
+	for _, moves := range [][]workspaceMove{plan.renames, plan.trash} {
+		for _, move := range moves {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if previous, exists := claimed[move.to]; exists {
+				return fmt.Errorf("cannot move both %q and %q to %q", previous, move.from, move.to)
+			}
+			claimed[move.to] = move.from
+			if err := move.checkDestination(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (move workspaceMove) checkDestination() error {
+	if err := checkWorkspacePath(move.to); err != nil {
+		return err
+	}
+	_, err := os.Lstat(filepath.Join(getWorkspaceDir(), move.to))
+	if err == nil {
+		return fmt.Errorf("cannot move %q: %q already exists", move.from, move.to)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// A symlink below the workspace can redirect a walk or move outside it.
+func checkWorkspacePath(name string) error {
+	if !fs.ValidPath(name) || !filepath.IsLocal(name) || name == "." {
+		return fmt.Errorf("invalid workspace path %q", name)
+	}
+	dir := getWorkspaceDir()
+	for _, component := range strings.Split(name, "/") {
+		dir = filepath.Join(dir, component)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to follow symlink %q", dir)
+		}
+	}
+	return nil
+}
+
+func applyMoves(ctx context.Context, moves []workspaceMove, logger *ProgressLogger) error {
+	for _, move := range moves {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := checkWorkspacePath(move.from); err != nil {
+			return err
+		}
+		// A destination can appear while Git jobs are running.
+		if err := move.checkDestination(); err != nil {
+			return err
+		}
+		src := filepath.Join(getWorkspaceDir(), move.from)
+		dst := filepath.Join(getWorkspaceDir(), move.to)
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			return fmt.Errorf("couldn't create parent for %q: %w", dst, err)
+		}
+		if err := os.Rename(src, dst); err != nil {
+			return fmt.Errorf("couldn't move %q to %q: %w", src, dst, err)
+		}
+		logger.Info(fmt.Sprintf("Moved '%s' to '%s'", src, dst))
+	}
+	return nil
+}

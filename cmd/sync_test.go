@@ -7,12 +7,9 @@ import (
 	"time"
 )
 
-func TestHasAlreadyProcessedRepo(t *testing.T) {
-	tidyAction := TidyAction{
-		remoteRepos: []string{
-			"gitlab.com/example/path1/path2",
-		},
-	}
+func TestProtectedRepositoryPaths(t *testing.T) {
+	paths := tidyPaths{roots: make(map[string]bool), parents: make(map[string]bool)}
+	paths.protect("gitlab.com/example/path1/path2")
 
 	tests := []struct {
 		filename string
@@ -29,9 +26,9 @@ func TestHasAlreadyProcessedRepo(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		result := tidyAction.HasAlreadyProcessedRepo(test.filename)
+		result := paths.contains(test.filename)
 		if result != test.expected {
-			t.Errorf("HasAlreadyProcessedRepo(%s) returned %v, expected %v", test.filename, result, test.expected)
+			t.Errorf("contains(%s) returned %v, expected %v", test.filename, result, test.expected)
 		}
 	}
 }

@@ -4,15 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"slices"
-	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -68,13 +64,11 @@ func init() {
 	cmdSync.Flags().BoolVar(&noCloneFlag, "no-clone", false, "Don't clone repos")
 	cmdSync.Flags().BoolVar(&noUpdateFlag, "no-update", false, "Don't update repos")
 	cmdSync.Flags().BoolVar(&noArchiveFlag, "no-archive", false, "Don't archive repos to $ORGIT_WORSPACE/.archive")
-	cmdSync.Flags().BoolVar(&tidyFlag, "tidy", false, "Tidy up the workspace, moving repos missing on the remote to $ORGIT_WORSPACE/.trash")
+	cmdSync.Flags().BoolVar(&tidyFlag, "tidy", false, "Reuse renamed checkouts and move missing repos and loose files to $ORGIT_WORKSPACE/.trash after sync")
 	cmdSync.Flags().StringVar(&logLevelFlag, "log-level", "info", "Set the log level (debug, verbose, info, quiet)")
 
 	rootCmd.AddCommand(cmdSync)
 }
-
-var dryRun = false
 
 func runUntilInterrupted(ctx context.Context, logger *ProgressLogger, run func(context.Context) error) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -117,265 +111,106 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 	listing := fmt.Sprintf("Listing repositories from %s", repoPath)
 	logger.SetActivity(listing)
 	logger.Info(fmt.Sprintf("%s (syncing to %s)", listing, repoPath.LocalPathAbsolute()))
-	workerPool := NewSyncReposWorkerPool(ctx, clone, update, archive, logger)
-	listErr := repoProvider.ListRepos(ctx, repoPath.Path, archive, workerPool.remoteReposChan)
-	close(workerPool.remoteReposChan)
+	workers := NewSyncReposWorkerPool(ctx, clone, update, archive, logger)
+	repos := make(chan RemoteRepo, RemoteReposChannelSize)
+	var listErr error
+	go func() {
+		listErr = repoProvider.ListRepos(ctx, repoPath.Path, archive, repos)
+		close(repos)
+	}()
+
+	// Normal sync streams work as pages arrive. Tidy needs the whole listing
+	// before it can tell whether a missing checkout is actually a rename.
+	var pending []RemoteRepo
+	for repo := range repos {
+		if ctx.Err() != nil || workers.canIgnore(repo) {
+			continue
+		}
+		if tidy {
+			pending = append(pending, repo)
+		} else {
+			workers.submit(repo)
+		}
+	}
+
+	var plan tidyPlan
+	if listErr != nil {
+		listErr = fmt.Errorf("couldn't list repos for '%s': %w", orgUrlStr, listErr)
+	} else if tidy && ctx.Err() == nil {
+		logger.SetActivity("Checking the workspace for moved repositories")
+		plan, err = planTidy(ctx, repoPath, pending, repoProvider, workers.ignore, logger)
+		if err == nil {
+			err = applyMoves(ctx, plan.renames, logger)
+		}
+		if err == nil {
+			for _, repo := range pending {
+				if ctx.Err() != nil {
+					break
+				}
+				workers.submit(repo)
+			}
+		}
+	}
+
 	logger.SetActivity("Waiting for repository operations")
-	workErr := workerPool.Wait()
+	workErr := workers.Wait()
 	if ctx.Err() != nil {
 		logger.EndProgressLine("cancelled")
 		return ctx.Err()
 	}
-	if listErr != nil {
+	if err := errors.Join(listErr, err, workErr); err != nil {
 		logger.EndProgressLine("incomplete")
-		return fmt.Errorf("couldn't list repos for '%s': %w", orgUrlStr, listErr)
+		return err
 	}
-	if workErr != nil {
-		logger.EndProgressLine("incomplete")
-	} else {
-		logger.EndProgressLine("done")
-	}
-	if tidy {
+	if len(plan.trash) > 0 {
 		logger.SetActivity("Tidying the workspace")
-		logger.Info("Tidying the workspace")
-		tidier := TidyAction{
-			repoProvider: repoProvider,
-			logger:       logger,
-			remoteRepos:  workerPool.getAllRemoteRepos(),
-		}
-		tidier.Tidy(ctx, repoPath)
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return workErr
-}
-
-func osMove(oldpath, newpath string) error {
-	if dryRun {
-		return nil
-	}
-
-	err := os.MkdirAll(filepath.Dir(newpath), 0755)
-	if err != nil {
-		return fmt.Errorf("couldn't create parent dir: %w", err)
-	}
-	err = os.Rename(oldpath, newpath)
-	if err != nil {
-		return fmt.Errorf("couldn't move directory: %w", err)
-	}
-	return nil
-}
-
-type TidyAction struct {
-	repoProvider RepoProvider
-	logger       *ProgressLogger
-	remoteRepos  []string
-}
-
-func (t *TidyAction) Tidy(ctx context.Context, repoPath RepoName) {
-	wg := sync.WaitGroup{}
-	err := fs.WalkDir(os.DirFS(getWorkspaceDir()), repoPath.String(), func(relativePath string, d fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return fs.SkipAll
-		}
-		if err != nil {
-			panic(err)
-		}
-
-		if !d.IsDir() {
-			return t.Trash(relativePath)
-		}
-
-		if slices.Contains(ignoreDirs, d.Name()) {
-			return fs.SkipDir
-		}
-
-		if t.HasAlreadyProcessedRepo(relativePath) {
-			return fs.SkipDir
-		}
-
-		if t.IsParentDirectoryForProcessedRepo(relativePath) {
-			return nil
-		}
-
-		absolutePath := filepath.Join(getWorkspaceDir(), relativePath)
-
-		if isGitRepo(absolutePath) {
-			reponame := MustParseRepoName(relativePath)
-
-			wg.Add(1)
-			go func(reponame RepoName) {
-				defer wg.Done()
-				tidyErr := t.doTidy(ctx, reponame)
-				if tidyErr != nil {
-					t.logger.Info(tidyErr.Error())
-				}
-			}(reponame)
-
-			return fs.SkipDir
-		}
-
-		err = t.Trash(relativePath)
-		if err != nil {
-			t.logger.Info(err.Error())
-		}
-
-		return fs.SkipDir
-	})
-	if err != nil {
-		panic(err)
-	}
-
-	wg.Wait()
-}
-
-// FIXME: remoteRepos is in blah/one/two but pathname is a file path which will cause issues on windows
-func (t *TidyAction) HasAlreadyProcessedRepo(pathname string) bool {
-	for _, r := range t.remoteRepos {
-		if pathname == r {
-			return true
-		}
-
-		// check if r is a parent directory of pathname
-		if strings.HasPrefix(pathname, r+string(filepath.Separator)) {
-			return true
+		if err := applyMoves(ctx, plan.trash, logger); err != nil {
+			logger.EndProgressLine("incomplete")
+			return err
 		}
 	}
-
-	return false
-}
-
-// FIXME: remoteRepos is in blah/one/two but pathname is a file path which will cause issues on windows
-func (t *TidyAction) IsParentDirectoryForProcessedRepo(pathname string) bool {
-	for _, r := range t.remoteRepos {
-		if strings.HasPrefix(r, pathname+string(filepath.Separator)) {
-			return true
-		}
-	}
-	return false
-}
-
-func (t *TidyAction) Trash(pathRelative string) error {
-	pathAbsolute := filepath.Join(getWorkspaceDir(), pathRelative)
-	trashPath := filepath.Join(getTrashDir(), pathRelative)
-
-	err := osMove(pathAbsolute, trashPath)
-	if err != nil {
-		return fmt.Errorf("couldn't move '%s' to '%s': %w", pathRelative, trashPath, err)
-	}
-	t.logger.Info(fmt.Sprintf("Moved '%s' to '%s'", pathAbsolute, trashPath))
-
-	return nil
-}
-
-func (t *TidyAction) doTidy(ctx context.Context, oldRepoName RepoName) error {
-	newRepo, err := t.repoProvider.GetRepo(ctx, oldRepoName.Path)
-	if errors.Is(err, ErrRepoNotFound) {
-		err = t.Trash(oldRepoName.String())
-		if err != nil {
-			return fmt.Errorf("couldn't trash '%s': %w", oldRepoName.String(), err)
-		} else {
-			return nil
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("couldn't get repo '%s': %w", oldRepoName.String(), err)
-	}
-
-	if newRepo.RepoName.LocalPathAbsolute() != oldRepoName.LocalPathAbsolute() {
-		err := osMove(oldRepoName.LocalPathAbsolute(), newRepo.RepoName.LocalPathAbsolute())
-		if err != nil {
-			return fmt.Errorf("couldn't move '%s' to '%s': %w", oldRepoName.LocalPathAbsolute(), newRepo.RepoName.LocalPathAbsolute(), err)
-		}
-
-		t.logger.Info(fmt.Sprintf("Moved '%s' to '%s'", oldRepoName.LocalPathAbsolute(), newRepo.RepoName.LocalPathAbsolute()))
-	} else {
-		return fmt.Errorf("Expected new repo to have a different local dir: " + newRepo.RepoName.LocalPathAbsolute())
-	}
-
+	logger.EndProgressLine("done")
 	return nil
 }
 
 type syncReposWorkerPool struct {
-	workerPool              *pool.ContextPool
-	progressWriter          *ProgressLogger
-	cloneRepos              bool
-	updateRepos             bool
-	archiveRepos            bool
-	ignore                  *ignore.GitIgnore
-	remoteReposChan         chan RemoteRepo
-	remoteReposChanFinished chan struct{}
-
-	remoteRepos sync.Map
+	workerPool     *pool.ContextPool
+	progressWriter *ProgressLogger
+	cloneRepos     bool
+	updateRepos    bool
+	archiveRepos   bool
+	ignore         *ignore.GitIgnore
 }
 
 const SyncWorkerPoolSize = 100
 const RemoteReposChannelSize = SyncWorkerPoolSize * 20 // buffer 20 repos per worker
 
 func NewSyncReposWorkerPool(ctx context.Context, clone, update, archive bool, progressWriter *ProgressLogger) *syncReposWorkerPool {
-	p := &syncReposWorkerPool{
-		workerPool:              pool.New().WithMaxGoroutines(SyncWorkerPoolSize).WithContext(ctx),
-		cloneRepos:              clone,
-		updateRepos:             update,
-		archiveRepos:            archive,
-		progressWriter:          progressWriter,
-		ignore:                  getIgnorePatterns(),
-		remoteReposChan:         make(chan RemoteRepo, RemoteReposChannelSize),
-		remoteReposChanFinished: make(chan struct{}),
-		remoteRepos:             sync.Map{},
+	return &syncReposWorkerPool{
+		workerPool:     pool.New().WithMaxGoroutines(SyncWorkerPoolSize).WithContext(ctx),
+		cloneRepos:     clone,
+		updateRepos:    update,
+		archiveRepos:   archive,
+		progressWriter: progressWriter,
+		ignore:         getIgnorePatterns(),
 	}
-
-	go p.startRemoteReposChanListener(ctx)
-	return p
 }
 
-func (p *syncReposWorkerPool) getAllRemoteRepos() (repos []string) {
-	p.remoteRepos.Range(func(key, value interface{}) bool {
-		repos = append(repos, key.(string))
-		return true
-	})
-	return
-}
-
-func (p *syncReposWorkerPool) createJob(r RemoteRepo) func(context.Context) error {
-	if r.RepoName.String() == "" {
-		panic("RepoName is empty")
-	}
-	return func(ctx context.Context) error {
+func (p *syncReposWorkerPool) submit(r RemoteRepo) {
+	p.progressWriter.AddTotalToProgress(1)
+	p.workerPool.Go(func(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-
-		p.remoteRepos.Store(r.RepoName.String(), r)
-
-		err := p.doWork(ctx, r)
-		if err != nil {
+		if err := p.doWork(ctx, r); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			p.progressWriter.Info(err.Error())
 			return fmt.Errorf("error doing work: %w", err)
 		}
-
 		return nil
-	}
-}
-
-func (p *syncReposWorkerPool) startRemoteReposChanListener(ctx context.Context) {
-	for r := range p.remoteReposChan {
-		if ctx.Err() != nil {
-			break
-		}
-		if p.canIgnore(r) {
-			continue
-		}
-		p.progressWriter.AddTotalToProgress(1)
-
-		// start a new goroutine for each job
-		p.workerPool.Go(p.createJob(r))
-	}
-	close(p.remoteReposChanFinished)
+	})
 }
 
 type RemoteRepo struct {
@@ -386,8 +221,6 @@ type RemoteRepo struct {
 }
 
 func (p *syncReposWorkerPool) Wait() error {
-	<-p.remoteReposChanFinished
-
 	err := p.workerPool.Wait()
 	if err != nil {
 		return fmt.Errorf("couldn't sync all repos: %w", err)
@@ -397,7 +230,7 @@ func (p *syncReposWorkerPool) Wait() error {
 
 func (p *syncReposWorkerPool) canIgnore(r RemoteRepo) bool {
 	cleanRepoName := MustParseRepoName(r.CloneUrl)
-	if p.ignore.MatchesPath(cleanRepoName.String()) {
+	if p.ignore.MatchesPath(cleanRepoName.String() + "/") {
 		p.progressWriter.EventIgnoredRepo(cleanRepoName.String())
 		return true
 	}
