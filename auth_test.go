@@ -231,7 +231,10 @@ func TestGithubCLIOncePerSync(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer test-token" || strings.Contains(r.URL.String(), "test-token") {
 			t.Error("expected a bearer token only in the authorization header")
 		}
-		if r.URL.Path == "/orgs/team/repos" {
+		switch r.URL.Path {
+		case "/orgs/team":
+			return apiResponse(http.StatusOK, "{}"), nil
+		case "/orgs/team/repos":
 			return apiResponse(http.StatusOK, "[]"), nil
 		}
 		return apiResponse(http.StatusNotFound, "{}"), nil
@@ -241,8 +244,7 @@ func TestGithubCLIOncePerSync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		gh := p.(githubRepoProvider)
-		if err := gh.listReposByOrg(context.Background(), "team", true, make(chan remoteRepo)); err != nil {
+		if err := p.listRepos(context.Background(), "team", true, make(chan remoteRepo)); err != nil {
 			t.Fatal(err)
 		}
 		var wg sync.WaitGroup

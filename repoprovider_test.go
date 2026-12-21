@@ -121,7 +121,11 @@ func apiResponse(status int, body string) *http.Response {
 }
 
 func TestInvalidProviderURLs(t *testing.T) {
-	if _, err := githubRemoteRepo(&github.Repository{CloneURL: github.String("test-secret")}); err == nil || strings.Contains(err.Error(), "test-secret") {
+	fetch := func(github.ListOptions) ([]*github.Repository, *github.Response, error) {
+		return []*github.Repository{{CloneURL: github.String("test-secret")}}, &github.Response{}, nil
+	}
+	repos := make(chan remoteRepo, 1)
+	if err := listGithubPages(context.Background(), "org team", true, repos, fetch); err == nil || strings.Contains(err.Error(), "test-secret") || len(repos) != 0 {
 		t.Fatalf("expected a safe GitHub error, got %v", err)
 	}
 	for _, project := range []*gitlab.Project{nil, {WebURL: "test-secret"}} {
@@ -183,6 +187,102 @@ func TestGithubRepositoryDiscovery(t *testing.T) {
 				t.Errorf("lookup returned %+v, %v, want %+v", got, err, want)
 			}
 		})
+	}
+}
+
+func TestGitHubPartialListing(t *testing.T) {
+	for _, kind := range []string{"org", "user"} {
+		t.Run(kind, func(t *testing.T) {
+			repos := make(chan remoteRepo, 3)
+			gh := newGithubRepoProvider()
+			path := "/" + kind + "s/team/repos"
+			requests := 0
+			gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				requests++
+				if requests == 1 && r.URL.Path == "/orgs/team" {
+					if kind == "user" {
+						return apiResponse(http.StatusNotFound, "{}"), nil
+					}
+					return apiResponse(http.StatusOK, "{}"), nil
+				}
+				if r.URL.Path != path || r.URL.Query().Get("per_page") != "100" {
+					t.Fatalf("unexpected listing request %s", r.URL)
+				}
+				switch requests {
+				case 2:
+					resp := apiResponse(http.StatusOK, `[
+						{"clone_url":"https://github.com/team/old.git","archived":true},
+						{"clone_url":"https://github.com/team/current.git"}
+					]`)
+					resp.Header.Set("Link", "<https://api.github.com"+path+`?page=4>; rel="next"`)
+					return resp, nil
+				case 3:
+					if r.URL.Query().Get("page") != "4" || len(repos) != 2 {
+						t.Fatalf("expected both results before following the next link, got %d before %s", len(repos), r.URL)
+					}
+					return apiResponse(http.StatusUnauthorized, `{"message":"test-secret"}`), nil
+				default:
+					t.Fatalf("unexpected extra request %s", r.URL)
+					return nil, nil
+				}
+			})})
+			err := gh.listRepos(context.Background(), "team", true, repos)
+			if err == nil || !strings.Contains(err.Error(), kind+" team") || !strings.Contains(err.Error(), "HTTP 401") || strings.Contains(err.Error(), "test-secret") {
+				t.Fatalf("expected a sanitized second-page error for %s, got %v", kind, err)
+			}
+			if len(repos) != 2 {
+				t.Fatalf("expected two results, got %d", len(repos))
+			}
+			first, second := <-repos, <-repos
+			if first.name.path != "team/old" || !first.isArchived || second.name.path != "team/current" || second.isArchived {
+				t.Fatalf("unexpected results: %+v, %+v", first, second)
+			}
+		})
+	}
+}
+
+func TestGitHubCancelBetweenPages(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fetch := func(options github.ListOptions) ([]*github.Repository, *github.Response, error) {
+		if options.Page == 2 {
+			t.Fatal("requested another page after cancellation")
+		}
+		cancel()
+		return nil, &github.Response{NextPage: 2}, nil
+	}
+	if err := listGithubPages(ctx, "user team", true, make(chan remoteRepo), fetch); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+}
+
+func TestGitHubCancelDuringDelivery(t *testing.T) {
+	fetch := func(github.ListOptions) ([]*github.Repository, *github.Response, error) {
+		return []*github.Repository{
+			{CloneURL: github.String("https://github.com/team/first.git")},
+			{CloneURL: github.String("https://github.com/team/second.git")},
+		}, &github.Response{}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	repos := make(chan remoteRepo)
+	done := make(chan error, 1)
+	go func() { done <- listGithubPages(ctx, "org team", true, repos, fetch) }()
+	select {
+	case <-repos:
+		cancel() // No receiver for the second repository.
+	case err := <-done:
+		t.Fatalf("listing ended before delivery: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("no repository delivered")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("delivery ignored cancellation")
 	}
 }
 

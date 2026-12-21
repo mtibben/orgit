@@ -4,6 +4,7 @@ linters:
   enable:
     - bodyclose
     - contextcheck
+    - dupl
     - errorlint
     - gocognit
     - nilerr

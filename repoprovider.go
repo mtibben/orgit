@@ -189,102 +189,62 @@ func githubRemoteRepo(repo *github.Repository) (remoteRepo, error) {
 	}, nil
 }
 
-func (gh githubRepoProvider) listRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan remoteRepo) error {
+func (gh githubRepoProvider) listRepos(ctx context.Context, owner string, includeArchived bool, repos chan remoteRepo) error {
 	if err := gh.initClient(ctx); err != nil {
 		return err
 	}
-	_, resp, err := gh.client.Organizations.Get(ctx, org)
+	_, resp, err := gh.client.Organizations.Get(ctx, owner)
 	if err == nil {
-		return gh.listReposByOrg(ctx, org, includeArchived, remoteRepoChan)
+		var opts github.RepositoryListByOrgOptions
+		fetch := func(options github.ListOptions) ([]*github.Repository, *github.Response, error) {
+			opts.ListOptions = options
+			return gh.client.Repositories.ListByOrg(ctx, owner, &opts)
+		}
+		return listGithubPages(ctx, "org "+owner, includeArchived, repos, fetch)
 	}
 	if resp == nil || resp.StatusCode != http.StatusNotFound {
-		return fmt.Errorf("couldn't look up GitHub organization %q: %w", org, githubAPIError(err, resp))
+		return fmt.Errorf("couldn't look up GitHub organization %q: %w", owner, githubAPIError(err, resp))
 	}
 
-	return gh.listReposByUser(ctx, org, includeArchived, remoteRepoChan)
+	var opts github.RepositoryListByUserOptions
+	fetch := func(options github.ListOptions) ([]*github.Repository, *github.Response, error) {
+		opts.ListOptions = options
+		return gh.client.Repositories.ListByUser(ctx, owner, &opts)
+	}
+	return listGithubPages(ctx, "user "+owner, includeArchived, repos, fetch)
 }
 
-func (gh githubRepoProvider) listReposByUser(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan remoteRepo) error {
-	if err := gh.initClient(ctx); err != nil {
-		return err
-	}
-	opt := &github.RepositoryListByUserOptions{
-		ListOptions: github.ListOptions{
-			PerPage: apiPageSize,
-		},
-	}
+type fetchGithubPage func(github.ListOptions) ([]*github.Repository, *github.Response, error)
+
+// Deliver each page as it arrives so sync can start work during discovery.
+func listGithubPages(ctx context.Context, source string, includeArchived bool, repos chan<- remoteRepo, fetch fetchGithubPage) error {
+	options := github.ListOptions{PerPage: apiPageSize}
 	for {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("cancelled listing Github repos for user %s: %w", org, ctx.Err())
-		default:
-			repos, resp, err := gh.client.Repositories.ListByUser(ctx, org, opt)
-			if err != nil {
-				return fmt.Errorf("error listing repos for user %s: %w", org, githubAPIError(err, resp))
-			}
-
-			for _, repo := range repos {
-				if repo.GetArchived() && !includeArchived {
-					continue
-				}
-				remote, err := githubRemoteRepo(repo)
-				if err != nil {
-					return err
-				}
-				select {
-				case remoteRepoChan <- remote:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-
-			if resp.NextPage == 0 {
-				return nil
-			}
-			opt.Page = resp.NextPage
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("cancelled listing Github repos for %s: %w", source, err)
 		}
-	}
-}
-
-func (gh githubRepoProvider) listReposByOrg(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan remoteRepo) error {
-	if err := gh.initClient(ctx); err != nil {
-		return err
-	}
-	opt := &github.RepositoryListByOrgOptions{
-		ListOptions: github.ListOptions{
-			PerPage: apiPageSize,
-		},
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("cancelled listing Github repos for org %s: %w", org, ctx.Err())
-		default:
-			repos, resp, err := gh.client.Repositories.ListByOrg(ctx, org, opt)
-			if err != nil {
-				return fmt.Errorf("error listing repos for org %s: %w", org, githubAPIError(err, resp))
-			}
-
-			for _, repo := range repos {
-				if repo.GetArchived() && !includeArchived {
-					continue
-				}
-				remote, err := githubRemoteRepo(repo)
-				if err != nil {
-					return err
-				}
-				select {
-				case remoteRepoChan <- remote:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-
-			if resp.NextPage == 0 {
-				return nil
-			}
-			opt.Page = resp.NextPage
+		page, resp, err := fetch(options)
+		if err != nil {
+			return fmt.Errorf("error listing repos for %s: %w", source, githubAPIError(err, resp))
 		}
+		for _, repo := range page {
+			if repo.GetArchived() && !includeArchived {
+				continue
+			}
+			remote, err := githubRemoteRepo(repo)
+			if err != nil {
+				return err
+			}
+			select {
+			case repos <- remote:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if resp.NextPage == 0 {
+			return nil
+		}
+		options.Page = resp.NextPage
 	}
 }
 
