@@ -119,8 +119,8 @@ func (c *getCmdContext) echoEval(shCmd string) error {
 	return nil
 }
 
-func init() {
-	var update bool
+func newGetCommand() *cobra.Command {
+	var update, jsonOutput bool
 
 	var cmdGet = &cobra.Command{
 		Use:   "get [flags] PROJECT_URL[@COMMIT]...",
@@ -135,7 +135,10 @@ Arguments:
                Defaults to the remote HEAD. Use --update for an existing checkout.
 `,
 		Args: cobra.MinimumNArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if jsonOutput {
+				return getJSON(cmd.OutOrStdout(), args, update)
+			}
 			for _, gitUrlArg := range args {
 				gitUrl, branchOrCommit, err := parseArgsForGetCmd(gitUrlArg)
 				if err != nil {
@@ -158,12 +161,90 @@ Arguments:
 					os.Exit(1)
 				}
 			}
+			return nil
 		},
 	}
 
 	cmdGet.Flags().BoolVar(&update, "update", false, "Stash uncommitted changes and pull the latest changes from the remote")
 
-	rootCmd.AddCommand(cmdGet)
+	addJSONFlag(cmdGet, &jsonOutput)
+	return cmdGet
+}
+
+func getJSON(out io.Writer, args []string, update bool) error {
+	report := newJSONReport()
+	for i, arg := range args {
+		repo, ref, err := parseJSONGetArg(arg)
+		if err != nil {
+			report.fail("invalid_repository", "", fmt.Sprintf("Invalid repository argument %d", i+1))
+			continue
+		}
+		dir := getLocalDir(repo)
+		result := jsonRepository{Path: workspaceRelative(dir), jsonCheckout: &jsonCheckout{RequestedRef: ref}}
+		c := getCmdContext{
+			shellCommand: func(command string) *exec.Cmd {
+				cmd := newShellCmd(command)
+				cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+				return cmd
+			},
+			workingDir:  dir,
+			stdout:      io.Discard,
+			stderr:      io.Discard,
+			cmdEchoFunc: func(string, string) {},
+			result:      &result,
+		}
+		if err := c.doGet(repo, ref, update); err != nil {
+			report.fail("get_failed", result.Path, "Could not get repository")
+			continue
+		}
+		c.recordCheckout()
+		report.Repositories = append(report.Repositories, result)
+	}
+	return report.write(out)
+}
+
+func parseJSONGetArg(arg string) (*url.URL, string, error) {
+	// Git refs can contain literal percent signs and additional @ characters.
+	// Only the repository portion follows URL escaping rules.
+	location, ref, hasRef := strings.Cut(arg, "@")
+	if location == "" || strings.Contains(arg, "?") {
+		return nil, "", errInvalidRepoPath
+	}
+	// An @ before the first path separator could introduce a host after
+	// credentials, even without a scheme. Never report that prefix as a path.
+	_, hostPath, hasScheme := strings.Cut(location, "://")
+	if !hasScheme {
+		hostPath = strings.TrimPrefix(location, "//")
+	}
+	if hasRef && !strings.Contains(hostPath, "/") {
+		return nil, "", errInvalidRepoPath
+	}
+	repo, err := getGitUrl(location)
+	if err != nil || repo.User != nil {
+		return nil, "", errInvalidRepoPath
+	}
+	return repo, ref, nil
+}
+
+func (c *getCmdContext) recordCheckout() {
+	result := c.result
+	if result.Action == "skipped" || result.Commit != "" {
+		return
+	}
+	// A single local lookup covers default branches and detached HEAD.
+	// An empty repository has no revision to report.
+	head, err := c.refOutput("git rev-parse HEAD --symbolic-full-name HEAD")
+	if err != nil {
+		return
+	}
+	commit, branch, _ := strings.Cut(head, "\n")
+	result.Commit = commit
+	if result.ResolvedRef == "" {
+		result.ResolvedRef = strings.TrimPrefix(branch, "refs/heads/")
+		if branch == "HEAD" {
+			result.ResolvedRef = result.RequestedRef
+		}
+	}
 }
 
 type getCmdContext struct {
@@ -172,18 +253,30 @@ type getCmdContext struct {
 	stdout       io.Writer
 	stderr       io.Writer
 	cmdEchoFunc  func(cmd, dir string)
+	result       *jsonRepository
 }
 
 func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update bool) error {
 	existing := dirExists(c.workingDir)
+	if c.result != nil {
+		c.result.Action = "cloned"
+		if existing {
+			c.result.Action = "updated"
+		}
+	}
 	if existing {
 		if !isGitRepo(c.workingDir) {
 			return fmt.Errorf("'%s' already exists but is not a git repository", c.workingDir)
 		}
 		if !update {
+			if c.result != nil {
+				c.result.Action = "skipped"
+			}
 			return nil
 		}
-		fmt.Fprintf(os.Stderr, "In '%s'\n", c.workingDir)
+		if c.stderr != nil {
+			fmt.Fprintf(c.stderr, "In '%s'\n", c.workingDir)
+		}
 	}
 
 	// Only get treats @latest specially. Sync can have a default branch
@@ -194,6 +287,9 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 	if existing {
 		if err := c.doUpdate(gitUrl, branchOrCommit); err != nil {
 			if errors.Is(err, errNoCommits) {
+				if c.result != nil {
+					c.result.Action = "skipped"
+				}
 				return nil
 			}
 			return err

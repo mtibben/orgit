@@ -20,11 +20,11 @@ func TestProgressWhileListingAndAfterCompletion(t *testing.T) {
 	}
 	logger.addTotalToProgress(3)
 	logger.eventUpdatedRepo("project")
-	logger.eventSyncedRepoError(errors.New("fetch failed"))
+	logger.eventSyncedRepoError("repo", errors.New("fetch failed"))
 	if !strings.Contains(out.String(), "2/3 (1 failed)") {
 		t.Errorf("missing progress after error: %q", out.String())
 	}
-	logger.eventSyncedRepoError(errors.New("clone failed"))
+	logger.eventSyncedRepoError("repo", errors.New("clone failed"))
 	logger.endProgressLine("incomplete")
 	if !strings.HasSuffix(out.String(), "Sync incomplete: 3 repositories\n  1 updated\n  2 failed\n") {
 		t.Errorf("unexpected final progress: %q", out.String())
@@ -94,7 +94,7 @@ func TestProgressConcurrentOutcomes(t *testing.T) {
 			logger.eventUpdatedRepo("current")
 			logger.eventSkippedRepo("skip")
 			logger.eventArchivedRepo("old")
-			logger.eventSyncedRepoError(errors.New("failed"))
+			logger.eventSyncedRepoError("repo", errors.New("failed"))
 		}()
 	}
 	wg.Wait()

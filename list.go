@@ -23,12 +23,8 @@ const listWorkerLimit = 16
 
 var ignoreDirs = []string{archiveDir, trashDir}
 
-func init() {
-	rootCmd.AddCommand(newListCommand())
-}
-
 type listOptions struct {
-	dirty, fullPath, archived, status, tree bool
+	dirty, fullPath, archived, status, tree, json bool
 }
 
 func newListCommand() *cobra.Command {
@@ -39,6 +35,9 @@ func newListCommand() *cobra.Command {
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.json && opts.tree {
+				return invalidJSONArguments(cmd, "--tree and --json cannot be combined")
+			}
 			baseDir := getWorkspaceDir()
 			if opts.archived {
 				baseDir = filepath.Join(baseDir, archiveDir)
@@ -51,6 +50,7 @@ func newListCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.archived, "archived", false, "List archived repositories")
 	cmd.Flags().BoolVar(&opts.status, "status", false, "Show branch, file changes and commits ahead of or behind the upstream without fetching")
 	cmd.Flags().BoolVar(&opts.tree, "tree", false, "Group repositories by host and directory in a tree")
+	addJSONFlag(cmd, &opts.json)
 	return cmd
 }
 
@@ -60,24 +60,16 @@ type listEntry struct {
 	err    error
 }
 
-func (opts listOptions) list(ctx context.Context, baseDir string, out io.Writer) error {
-	if opts.fullPath {
-		absolute, err := filepath.Abs(baseDir)
-		if err != nil {
-			return err
-		}
-		baseDir = absolute
-	}
+func (opts listOptions) scan(ctx context.Context, baseDir string) ([]listEntry, error) {
 	entries, err := workspaceRepos(baseDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// WalkDir already visits siblings in name order. Only flat output
 	// needs a second sort by complete path (e.g. team-extra before team/a).
 	if !opts.tree {
 		slices.SortFunc(entries, func(a, b listEntry) int { return strings.Compare(a.dir, b.dir) })
 	}
-	var errs []error
 	if opts.status || opts.dirty {
 		// Fill rows in place so slow repositories never change the output order.
 		workers := iter.Iterator[listEntry]{MaxGoroutines: listWorkerLimit}
@@ -86,19 +78,34 @@ func (opts listOptions) list(ctx context.Context, baseDir string, out io.Writer)
 				entry.status, entry.err = readRepoStatus(ctx, filepath.Join(baseDir, entry.dir), opts.status)
 			}
 		})
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+		return entries, ctx.Err()
+	}
+	return entries, nil
+}
 
+func (opts listOptions) list(ctx context.Context, baseDir string, out io.Writer) error {
+	var err error
+	if opts.fullPath {
+		baseDir, err = filepath.Abs(baseDir)
+	}
+	var entries []listEntry
+	if err == nil {
+		entries, err = opts.scan(ctx, baseDir)
+	}
+	if opts.json {
+		return opts.writeJSON(out, baseDir, entries, err)
+	}
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+	if opts.status || opts.dirty {
 		// Filter before grouping so failed or clean repositories cannot
 		// leave empty branches behind.
 		entries = slices.DeleteFunc(entries, func(entry listEntry) bool {
 			if entry.err != nil {
-				dir := entry.dir
-				if opts.fullPath {
-					dir = filepath.Join(baseDir, dir)
-				}
-				errs = append(errs, fmt.Errorf("%s: %w", dir, entry.err))
+				errs = append(errs, fmt.Errorf("%s: %w", opts.displayPath(baseDir, entry.dir), entry.err))
 				return true
 			}
 			return opts.dirty && !entry.status.dirty()
@@ -115,10 +122,7 @@ func (opts listOptions) list(ctx context.Context, baseDir string, out io.Writer)
 		errs = append(errs, opts.writeTree(baseDir, entries, out))
 	} else {
 		for _, entry := range entries {
-			dir := entry.dir
-			if opts.fullPath {
-				dir = filepath.Join(baseDir, dir)
-			}
+			dir := opts.displayPath(baseDir, entry.dir)
 			if opts.status {
 				fmt.Fprintf(table, "%s\t%s\t%s\n", displayName(dir), entry.status.branch, entry.status.summary())
 			} else if _, err := fmt.Fprintln(out, dir); err != nil {
@@ -130,6 +134,42 @@ func (opts listOptions) list(ctx context.Context, baseDir string, out io.Writer)
 		errs = append(errs, table.Flush())
 	}
 	return errors.Join(errs...)
+}
+
+func (opts listOptions) displayPath(baseDir, dir string) string {
+	if opts.fullPath {
+		return filepath.Join(baseDir, dir)
+	}
+	return dir
+}
+
+func (opts listOptions) writeJSON(out io.Writer, baseDir string, entries []listEntry, scanErr error) error {
+	report := newJSONReport()
+	if scanErr != nil {
+		report.fail("list_failed", "", "Could not list the workspace")
+		return report.write(out)
+	}
+	report.Repositories = make([]jsonRepository, 0, len(entries))
+	for _, entry := range entries {
+		dir := opts.displayPath(baseDir, entry.dir)
+		if entry.err != nil {
+			report.fail("status_failed", dir, "Could not read Git status")
+			continue
+		}
+		s := entry.status
+		if opts.dirty && !s.dirty() {
+			continue
+		}
+		repo := jsonRepository{Path: dir}
+		if opts.status {
+			repo.jsonRepoStatus = &jsonRepoStatus{
+				Branch: s.branch, Dirty: s.dirty(), Ahead: s.ahead, Behind: s.behind,
+				Staged: s.staged, Modified: s.modified, Untracked: s.untracked, Conflicted: s.conflicted,
+			}
+		}
+		report.Repositories = append(report.Repositories, repo)
+	}
+	return report.write(out)
 }
 
 // Keep tabs, line breaks and terminal control characters inside one label.

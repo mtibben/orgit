@@ -26,6 +26,7 @@ type progressLogger struct {
 
 	mu                       sync.Mutex
 	stats                    syncStats
+	report                   *jsonReport
 	activity                 string
 	stateProgressLineRunning bool
 }
@@ -89,6 +90,10 @@ func (s syncStats) processed() int {
 	return s.cloned + s.updated + s.archived + s.failed
 }
 
+func (s syncStats) unfinished() int {
+	return s.total - s.processed() - s.skipped
+}
+
 func (s syncStats) summary(status string) string {
 	unit := "repositories"
 	if s.total == 1 {
@@ -105,7 +110,7 @@ func (s syncStats) summary(status string) string {
 		{s.skipped, "skipped"},
 		{s.archived, "archived"},
 		{s.failed, "failed"},
-		{s.total - s.processed() - s.skipped, "unfinished"},
+		{s.unfinished(), "unfinished"},
 	} {
 		if outcome.count > 0 {
 			fmt.Fprintf(&out, "  %d %s\n", outcome.count, outcome.label)
@@ -125,6 +130,10 @@ func (p *progressLogger) record(counter *int, outcome, localDir string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	*counter++
+	if p.report != nil {
+		p.report.Repositories = append(p.report.Repositories, jsonRepository{Path: localDir, Action: outcome})
+		return
+	}
 	if p.logSyncedRepo {
 		p.infoLocked(outcome + " " + localDir)
 		return
@@ -136,7 +145,11 @@ func (p *progressLogger) eventArchivedRepo(localDir string) {
 	p.record(&p.stats.archived, "archived", localDir)
 }
 
-func (p *progressLogger) eventSyncedRepoError(err error) {
+func (p *progressLogger) eventSyncedRepoError(localDir string, err error) {
+	if p.report != nil {
+		p.record(&p.stats.failed, "failed", localDir)
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stats.failed++

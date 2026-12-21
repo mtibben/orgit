@@ -22,7 +22,8 @@ var logLevelFlag = "info"
 const archiveDir = ".archive"
 const trashDir = ".trash"
 
-func init() {
+func newSyncCommand() *cobra.Command {
+	var jsonOutput bool
 	noCloneFlag := false
 	noUpdateFlag := false
 	noArchiveFlag := false
@@ -37,12 +38,28 @@ func init() {
  2. update local repos by stashing uncommitted changes and switching to origin HEAD
  3. archive local repos that have been archived remotely by moving them to $ORGIT_WORKSPACE/.archive
 `,
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			orgUrlArg := args[0]
+			if jsonOutput {
+				// The API client's debug logger also reads this flag.
+				defer func(level string) { logLevelFlag = level }(logLevelFlag)
+				logLevelFlag = "quiet"
+			}
 			logger := newProgressLogger(logLevelFlag)
+			if jsonOutput {
+				logger.report = newJSONReport()
+			}
 			err := runUntilInterrupted(cmd.Context(), logger, func(ctx context.Context) error {
 				return doSync(ctx, orgUrlArg, !noCloneFlag, !noUpdateFlag, !noArchiveFlag, tidyFlag, logger)
 			})
+			if jsonOutput {
+				logger.report.finishSync(logger.stats, err)
+				writeErr := logger.report.write(cmd.OutOrStdout())
+				if errors.Is(err, context.Canceled) {
+					os.Exit(130)
+				}
+				return writeErr
+			}
 			if errors.Is(err, context.Canceled) {
 				if !logger.logInfo {
 					cmd.PrintErrln("Sync cancelled.")
@@ -53,6 +70,7 @@ func init() {
 				cmd.PrintErrln(err)
 				os.Exit(1)
 			}
+			return nil
 		},
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			if len(args) != 0 {
@@ -69,7 +87,8 @@ func init() {
 	cmdSync.Flags().BoolVar(&tidyFlag, "tidy", false, "Reuse renamed checkouts and move missing repos and loose files to $ORGIT_WORKSPACE/.trash after sync")
 	cmdSync.Flags().StringVar(&logLevelFlag, "log-level", "info", "Set the log level (debug, verbose, info, quiet)")
 
-	rootCmd.AddCommand(cmdSync)
+	addJSONFlag(cmdSync, &jsonOutput)
+	return cmdSync
 }
 
 func runUntilInterrupted(ctx context.Context, logger *progressLogger, run func(context.Context) error) error {
@@ -137,12 +156,18 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 
 	var plan tidyPlan
 	if listErr != nil {
+		if logger.report != nil && ctx.Err() == nil {
+			logger.report.fail("discovery_failed", "", "Could not list remote repositories")
+		}
 		listErr = fmt.Errorf("couldn't list repos for '%s': %w", orgUrlStr, listErr)
 	} else if tidy && ctx.Err() == nil {
 		logger.setActivity("Checking the workspace for moved repositories")
 		plan, err = planTidy(ctx, repoPath, pending, provider, workers.ignore, logger)
 		if err == nil {
 			err = applyMoves(ctx, plan.renames, logger)
+		}
+		if err != nil && logger.report != nil && ctx.Err() == nil {
+			logger.report.fail("tidy_failed", "", "Could not prepare workspace or move repositories")
 		}
 		if err == nil {
 			// A rename can bring an archived checkout into place. Count the
@@ -163,6 +188,9 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 	if err == nil && ctx.Err() == nil && len(plan.trash) > 0 {
 		logger.setActivity("Tidying the workspace")
 		err = applyMoves(ctx, plan.trash, logger)
+		if err != nil && logger.report != nil && ctx.Err() == nil {
+			logger.report.fail("tidy_failed", "", "Could not move obsolete paths to trash")
+		}
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -219,11 +247,13 @@ func (p *syncReposWorkerPool) enqueue(r remoteRepo) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := p.doWork(ctx, r); err != nil {
+		gitURL, _ := url.Parse(r.cloneURL)
+		localDir := getLocalDir(gitURL)
+		if err := p.doWork(ctx, r, gitURL, localDir); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			p.progressWriter.eventSyncedRepoError(err)
+			p.progressWriter.eventSyncedRepoError(localDir, err)
 			return fmt.Errorf("error doing work: %w", err)
 		}
 		return nil
@@ -250,9 +280,7 @@ func (p *syncReposWorkerPool) canIgnore(r remoteRepo) bool {
 	return p.ignore.dirs.MatchesPath(cleanRepoName.String())
 }
 
-func (p *syncReposWorkerPool) doWork(ctx context.Context, r remoteRepo) error {
-	gitUrl, _ := url.Parse(r.cloneURL)
-	localDir := getLocalDir(gitUrl)
+func (p *syncReposWorkerPool) doWork(ctx context.Context, r remoteRepo, gitUrl *url.URL, localDir string) error {
 	if r.isArchived {
 		if !p.archiveRepos {
 			p.progressWriter.eventSkippedRepo(localDir)
