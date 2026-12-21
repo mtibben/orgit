@@ -12,7 +12,10 @@ func TestIgnoreDirectoryRules(t *testing.T) {
 	w := t.TempDir()
 	t.Setenv("ORGIT_WORKSPACE", w)
 	writeFile(t, filepath.Join(w, ".orgitignore"), "build/\r\nkeep\n!keep/\ncache/\n!cache\n")
-	patterns := getIgnorePatterns()
+	patterns, err := getIgnorePatterns(w)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name      string
 		file, dir bool

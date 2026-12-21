@@ -175,11 +175,13 @@ Use Git's credential helpers for authentication. JSON mode rejects credentials a
 
 Use `errors[].code` for automation. Errors include a short message and a repository path when available. Raw Git diagnostics and API responses can contain credentials, so JSON omits them.
 
+If orgit cannot determine the workspace, it reports `workspace_unavailable`. Set `ORGIT_WORKSPACE` explicitly when running without a home directory. If sync reports `ignore_read_failed`, check that `.orgitignore` is readable and that any symlink points to an existing file.
+
 ## Configuration
 
 - `ORGIT_WORKSPACE` can be set to a directory where you want to store your git repositories. By default it will use `~/orgit`
 - `GITLAB_HOSTS` can be set to a comma separated list of custom GitLab hosts
-- A `$ORGIT_WORKSPACE/.orgitignore` file can be used to ignore certain repos when using `orgit sync`. This file uses the same syntax as `.gitignore` files and also applies to remote repos.
+- `$ORGIT_WORKSPACE/.orgitignore` is optional. It uses `.gitignore` syntax and applies to local and remote repositories. If the file exists but cannot be read, sync stops before listing repositories or changing the workspace.
 
 ### Authentication
 

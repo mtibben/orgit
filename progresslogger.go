@@ -17,6 +17,7 @@ const ansiSaveCursorPosition = "\033[s"
 const ansiClearLine = "\033[u\033[K"
 
 type progressLogger struct {
+	workspace           string
 	printer             *syncPrinter
 	writerFor           func(localDir string) io.Writer
 	logSyncedRepo       bool
@@ -34,16 +35,17 @@ type progressLogger struct {
 func newProgressLogger(logLevel string) *progressLogger {
 	switch logLevel {
 	case "debug":
-		return &progressLogger{
+		logger := &progressLogger{
 			printer:    newSyncPrinter(os.Stderr),
 			logExecCmd: true,
-			writerFor: func(localDir string) io.Writer {
-				return prefixer.New(os.Stderr, func() string {
-					return prefix(localDir)
-				})
-			},
-			logInfo: true,
+			logInfo:    true,
 		}
+		logger.writerFor = func(localDir string) io.Writer {
+			return prefixer.New(os.Stderr, func() string {
+				return prefix(logger.workspace, localDir)
+			})
+		}
+		return logger
 	case "verbose":
 		return &progressLogger{
 			printer:             newSyncPrinter(os.Stderr),
@@ -68,8 +70,8 @@ func newProgressLogger(logLevel string) *progressLogger {
 	}
 }
 
-func prefix(localDir string) string {
-	relDir, err := filepath.Rel(getWorkspaceDir(), localDir)
+func prefix(workspace, localDir string) string {
+	relDir, err := filepath.Rel(workspace, localDir)
 	if err != nil {
 		relDir = localDir
 	}

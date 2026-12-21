@@ -52,7 +52,7 @@ func (p tidyPaths) contains(name string) bool {
 	return false
 }
 
-func planTidy(ctx context.Context, group repoName, repos []syncTarget, provider repoProvider, ignored ignorePatterns, logger *progressLogger) (tidyPlan, error) {
+func planTidy(ctx context.Context, group repoName, repos []syncTarget, provider repoProvider, ws syncWorkspace, logger *progressLogger) (tidyPlan, error) {
 	var plan tidyPlan
 	root := group.String()
 	keep := tidyPaths{roots: make(map[string]bool), parents: make(map[string]bool)}
@@ -64,17 +64,17 @@ func planTidy(ctx context.Context, group repoName, repos []syncTarget, provider 
 		return plan, nil
 	}
 
-	if err := checkWorkspacePath(root); err != nil {
+	if err := checkWorkspacePath(ws.root, root); err != nil {
 		return plan, err
 	}
-	workspace := os.DirFS(getWorkspaceDir())
+	workspace := os.DirFS(ws.root)
 	if _, err := fs.Stat(workspace, root); errors.Is(err, fs.ErrNotExist) {
 		return plan, nil // first sync
 	} else if err != nil {
 		return plan, err
 	}
 
-	scan := tidyScan{root: root, keep: keep, ignored: ignored}
+	scan := tidyScan{root: root, keep: keep, workspace: ws}
 	if err := scan.walk(ctx, workspace, provider); err != nil {
 		return plan, fmt.Errorf("couldn't inspect %q: %w", root, err)
 	}
@@ -86,14 +86,14 @@ func planTidy(ctx context.Context, group repoName, repos []syncTarget, provider 
 		}
 		if errors.Is(lookup.err, errRepoNotFound) {
 			// Check before collapsing a missing checkout into its parent.
-			if err := checkLinkedWorktrees(filepath.Join(getWorkspaceDir(), name)); err != nil {
+			if err := checkLinkedWorktrees(filepath.Join(ws.root, name)); err != nil {
 				return tidyPlan{}, err
 			}
 			continue
 		}
 		keep.protect(name)
-		if lookup.err == nil && name != target && !ignored.dirs.MatchesPath(target) {
-			if err := checkLinkedWorktrees(filepath.Join(getWorkspaceDir(), name)); err != nil {
+		if lookup.err == nil && name != target && !ws.ignore.dirs.MatchesPath(target) {
+			if err := checkLinkedWorktrees(filepath.Join(ws.root, name)); err != nil {
 				return tidyPlan{}, err
 			}
 			keep.protect(target)
@@ -110,7 +110,7 @@ func planTidy(ctx context.Context, group repoName, repos []syncTarget, provider 
 		plan.trash = append(plan.trash, workspaceMove{name, path.Join(trashDir, name)})
 		last = name
 	}
-	return plan, plan.validate(ctx)
+	return plan, plan.validate(ctx, ws.root)
 }
 
 // Keep candidates and lookup results in walk order. Only the walker writes
@@ -118,7 +118,7 @@ func planTidy(ctx context.Context, group repoName, repos []syncTarget, provider 
 type tidyScan struct {
 	root       string
 	keep       tidyPaths
-	ignored    ignorePatterns
+	workspace  syncWorkspace
 	candidates []string
 	lookups    []*tidyLookup
 }
@@ -168,19 +168,19 @@ func (scan *tidyScan) visit(name string, entry fs.DirEntry, schedule func(string
 		return nil
 	}
 	if !entry.IsDir() {
-		if scan.ignored.files.MatchesPath(name) {
+		if scan.workspace.ignore.files.MatchesPath(name) {
 			scan.keep.protect(name)
 		} else if name != scan.root {
 			scan.candidates = append(scan.candidates, name)
 		}
 		return nil
 	}
-	if scan.keep.roots[name] || scan.ignored.dirs.MatchesPath(name) || slices.Contains(ignoreDirs, entry.Name()) {
+	if scan.keep.roots[name] || scan.workspace.ignore.dirs.MatchesPath(name) || slices.Contains(ignoreDirs, entry.Name()) {
 		scan.keep.protect(name)
 		return fs.SkipDir
 	}
 
-	info, err := os.Lstat(filepath.Join(getWorkspaceDir(), name, ".git"))
+	info, err := os.Lstat(filepath.Join(scan.workspace.root, name, ".git"))
 	if errors.Is(err, fs.ErrNotExist) {
 		if name != scan.root {
 			scan.candidates = append(scan.candidates, name)
@@ -238,7 +238,7 @@ func lookupMove(ctx context.Context, provider repoProvider, name string) (string
 
 // Check the whole plan before moving the first checkout. An existing
 // destination or two old names for the same project require manual resolution.
-func (plan tidyPlan) validate(ctx context.Context) error {
+func (plan tidyPlan) validate(ctx context.Context, workspace string) error {
 	claimed := make(map[string]string, len(plan.renames)+len(plan.trash))
 	batches := [][]workspaceMove{plan.renames, plan.trash}
 	for _, moves := range batches {
@@ -257,7 +257,7 @@ func (plan tidyPlan) validate(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := move.checkDestination(claimed); err != nil {
+			if err := move.checkDestination(workspace, claimed); err != nil {
 				return err
 			}
 		}
@@ -265,11 +265,10 @@ func (plan tidyPlan) validate(ctx context.Context) error {
 	return nil
 }
 
-func (move workspaceMove) checkDestination(claimed map[string]string) error {
-	if err := checkWorkspacePath(move.to); err != nil {
+func (move workspaceMove) checkDestination(workspace string, claimed map[string]string) error {
+	if err := checkWorkspacePath(workspace, move.to); err != nil {
 		return err
 	}
-	workspace := getWorkspaceDir()
 	// Concurrent lookups can reveal a destination after the walk has
 	// already passed its parent. Check both repositories and worktrees
 	// before approving the plan and again immediately before the rename.
@@ -294,7 +293,7 @@ func (move workspaceMove) checkDestination(claimed map[string]string) error {
 	if err != nil {
 		return err
 	}
-	if move.isCaseOnlyRename(dst) {
+	if move.isCaseOnlyRename(workspace, dst) {
 		return nil
 	}
 	return fmt.Errorf("cannot move %q: %q already exists", move.from, move.to)
@@ -302,20 +301,19 @@ func (move workspaceMove) checkDestination(claimed map[string]string) error {
 
 // On case-insensitive volumes the new spelling already resolves to the source.
 // Let Rename update the directory entry only when both paths name that checkout.
-func (move workspaceMove) isCaseOnlyRename(dst fs.FileInfo) bool {
+func (move workspaceMove) isCaseOnlyRename(workspace string, dst fs.FileInfo) bool {
 	if !dst.IsDir() || move.from == move.to || !strings.EqualFold(move.from, move.to) {
 		return false
 	}
-	src, err := os.Lstat(filepath.Join(getWorkspaceDir(), move.from))
+	src, err := os.Lstat(filepath.Join(workspace, move.from))
 	return err == nil && os.SameFile(src, dst)
 }
 
 // A symlink below the workspace can redirect a walk or move outside it.
-func checkWorkspacePath(name string) error {
+func checkWorkspacePath(dir, name string) error {
 	if !fs.ValidPath(name) || !filepath.IsLocal(name) || name == "." {
 		return fmt.Errorf("invalid workspace path %q", name)
 	}
-	dir := getWorkspaceDir()
 	for _, component := range strings.Split(name, "/") {
 		dir = filepath.Join(dir, component)
 		info, err := os.Lstat(dir)
@@ -332,20 +330,20 @@ func checkWorkspacePath(name string) error {
 	return nil
 }
 
-func applyMoves(ctx context.Context, moves []workspaceMove, logger *progressLogger) error {
+func applyMoves(ctx context.Context, workspace string, moves []workspaceMove, logger *progressLogger) error {
 	for _, move := range moves {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := checkWorkspacePath(move.from); err != nil {
+		if err := checkWorkspacePath(workspace, move.from); err != nil {
 			return err
 		}
 		// A destination can appear while Git jobs are running.
-		if err := move.checkDestination(nil); err != nil {
+		if err := move.checkDestination(workspace, nil); err != nil {
 			return err
 		}
-		src := filepath.Join(getWorkspaceDir(), move.from)
-		dst := filepath.Join(getWorkspaceDir(), move.to)
+		src := filepath.Join(workspace, move.from)
+		dst := filepath.Join(workspace, move.to)
 		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 			return fmt.Errorf("couldn't create parent for %q: %w", dst, err)
 		}

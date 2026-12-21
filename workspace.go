@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -33,10 +35,24 @@ type ignorePatterns struct {
 	files, dirs *ignore.GitIgnore
 }
 
-func getIgnorePatterns() ignorePatterns {
-	data, err := os.ReadFile(filepath.Join(getWorkspaceDir(), ".orgitignore"))
+type syncWorkspace struct {
+	root   string
+	ignore ignorePatterns
+}
+
+func getIgnorePatterns(root string) (ignorePatterns, error) {
+	name := filepath.Join(root, ".orgitignore")
+	// Only an absent entry is optional. A dangling symlink or a file that
+	// disappears between inspection and reading must stop sync.
+	var data []byte
+	_, err := os.Lstat(name)
+	if err == nil {
+		data, err = os.ReadFile(name)
+	} else if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
 	if err != nil {
-		data = nil
+		return ignorePatterns{}, fmt.Errorf("cannot read ignore rules: %w", err)
 	}
 	lines := strings.Split(string(data), "\n")
 	files := ignore.CompileIgnoreLines(lines...)
@@ -46,23 +62,22 @@ func getIgnorePatterns() ignorePatterns {
 	for i, line := range lines {
 		lines[i] = strings.TrimSuffix(strings.TrimRight(line, " \r"), "/")
 	}
-	return ignorePatterns{files: files, dirs: ignore.CompileIgnoreLines(lines...)}
+	return ignorePatterns{files: files, dirs: ignore.CompileIgnoreLines(lines...)}, nil
 }
 
-func getWorkspaceDir() string {
+const workspaceHint = "Cannot determine the workspace. Set ORGIT_WORKSPACE"
+
+func getWorkspaceDir() (string, error) {
 	if dir := os.Getenv("ORGIT_WORKSPACE"); dir != "" {
-		return dir
+		return dir, nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("%s: %w", workspaceHint, err)
 	}
-	return filepath.Join(home, "orgit")
+	return filepath.Join(home, "orgit"), nil
 }
 
-func getLocalDir(gitUrl *url.URL) string {
-	localDir := filepath.Join(getWorkspaceDir(), gitUrl.Host, gitUrl.Path)
-	localDir = strings.TrimSuffix(localDir, ".git")
-
-	return localDir
+func checkoutDir(root string, gitURL *url.URL) string {
+	return strings.TrimSuffix(filepath.Join(root, gitURL.Host, gitURL.Path), ".git")
 }

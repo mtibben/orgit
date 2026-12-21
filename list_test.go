@@ -52,7 +52,11 @@ func TestWorkspaceDefaultsToHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := getWorkspaceDir(), filepath.Join(dir, "orgit"); got != want {
+	got, err := getWorkspaceDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(dir, "orgit"); got != want {
 		t.Errorf("workspace = %q, want %q", got, want)
 	}
 }

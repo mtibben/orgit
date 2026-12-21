@@ -38,7 +38,10 @@ func newListCommand() *cobra.Command {
 			if opts.json && opts.tree {
 				return invalidJSONArguments(cmd, "--tree and --json cannot be combined")
 			}
-			baseDir := getWorkspaceDir()
+			baseDir, err := getWorkspaceDir()
+			if err != nil {
+				return workspaceFailure(cmd, opts.json, err)
+			}
 			if opts.archived {
 				baseDir = filepath.Join(baseDir, archiveDir)
 			}

@@ -85,8 +85,12 @@ Arguments:
 `,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			root, err := getWorkspaceDir()
+			if err != nil {
+				return workspaceFailure(cmd, jsonOutput, err)
+			}
 			if jsonOutput {
-				return getJSON(cmd.Context(), cmd.OutOrStdout(), args, update)
+				return getJSON(cmd.Context(), cmd.OutOrStdout(), root, args, update)
 			}
 			// Argument errors still get Cobra's usage. Report runtime failures once.
 			cmd.SilenceErrors, cmd.SilenceUsage = true, true
@@ -97,7 +101,7 @@ Arguments:
 					return err
 				}
 
-				dir := getLocalDir(gitUrl)
+				dir := checkoutDir(root, gitUrl)
 
 				getCmdContext := &getCmdContext{
 					gitCommand:  newGitCommand,
@@ -122,7 +126,7 @@ Arguments:
 	return cmdGet
 }
 
-func getJSON(ctx context.Context, out io.Writer, args []string, update bool) error {
+func getJSON(ctx context.Context, out io.Writer, root string, args []string, update bool) error {
 	report := newJSONReport()
 	for i, arg := range args {
 		repo, ref, err := parseGetArg(arg, true)
@@ -130,8 +134,8 @@ func getJSON(ctx context.Context, out io.Writer, args []string, update bool) err
 			report.fail("invalid_repository", "", fmt.Sprintf("Invalid repository argument %d", i+1))
 			continue
 		}
-		dir := getLocalDir(repo)
-		result := jsonRepository{Path: workspaceRelative(dir), jsonCheckout: &jsonCheckout{RequestedRef: ref}}
+		dir := checkoutDir(root, repo)
+		result := jsonRepository{Path: workspaceRelative(root, dir), jsonCheckout: &jsonCheckout{RequestedRef: ref}}
 		c := getCmdContext{
 			gitCommand: func(dir string, args ...string) *exec.Cmd {
 				return nonInteractiveGitCommand(ctx, dir, args...)

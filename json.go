@@ -88,8 +88,8 @@ func (r *jsonReport) write(out io.Writer) error {
 	return nil
 }
 
-func workspaceRelative(dir string) string {
-	rel, err := filepath.Rel(getWorkspaceDir(), dir)
+func workspaceRelative(root, dir string) string {
+	rel, err := filepath.Rel(root, dir)
 	if err != nil {
 		return ""
 	}
@@ -98,7 +98,7 @@ func workspaceRelative(dir string) string {
 
 // Workers only append outcomes under the progress lock. Convert paths, sort
 // and build errors after all workers have returned.
-func (r *jsonReport) finishSync(stats syncStats, err error) {
+func (r *jsonReport) finishSync(root string, stats syncStats, err error) {
 	r.Summary = &jsonSummary{
 		Total: stats.total, Cloned: stats.cloned, Updated: stats.updated,
 		Skipped: stats.skipped, Archived: stats.archived, Failed: stats.failed,
@@ -106,7 +106,7 @@ func (r *jsonReport) finishSync(stats syncStats, err error) {
 	}
 	for i := range r.Repositories {
 		repo := &r.Repositories[i]
-		repo.Path = workspaceRelative(repo.Path)
+		repo.Path = workspaceRelative(root, repo.Path)
 	}
 	slices.SortFunc(r.Repositories, func(a, b jsonRepository) int {
 		if cmp := strings.Compare(a.Path, b.Path); cmp != 0 {
@@ -179,5 +179,15 @@ func jsonRequested(cmd *cobra.Command, args []string) bool {
 func invalidJSONArguments(cmd *cobra.Command, message string) error {
 	report := newJSONReport()
 	report.fail("invalid_arguments", "", message)
+	return report.write(cmd.OutOrStdout())
+}
+
+func workspaceFailure(cmd *cobra.Command, jsonOutput bool, err error) error {
+	cmd.SilenceUsage = true
+	if !jsonOutput {
+		return err
+	}
+	report := newJSONReport()
+	report.fail("workspace_unavailable", "", workspaceHint)
 	return report.write(cmd.OutOrStdout())
 }
