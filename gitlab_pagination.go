@@ -72,7 +72,7 @@ func (p gitlabPage) pagination(last int) (int, int, error) {
 	return next, last, nil
 }
 
-func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch fetchGitlabPage) error {
+func listGitlabProjects(ctx context.Context, repos chan<- remoteRepo, fetch fetchGitlabPage) error {
 	requestCtx, stop := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() {
@@ -149,11 +149,11 @@ func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch fetc
 			if project.RepositoryAccessLevel == "disabled" {
 				continue
 			}
-			repo := RemoteRepo{
-				RepoName:      MustParseRepoName(project.WebURL),
-				CloneUrl:      project.HTTPURLToRepo,
-				IsArchived:    project.Archived,
-				DefaultBranch: project.DefaultBranch,
+			repo := remoteRepo{
+				name:          mustParseRepoName(project.WebURL),
+				cloneURL:      project.HTTPURLToRepo,
+				isArchived:    project.Archived,
+				defaultBranch: project.DefaultBranch,
 			}
 			select {
 			case repos <- repo:

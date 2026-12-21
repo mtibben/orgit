@@ -60,7 +60,7 @@ func TestProtectedRepositoryPaths(t *testing.T) {
 func TestSyncUnknownHost(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
-		done <- doSync(context.Background(), "unknown.invalid/group", false, false, false, false, NewProgressLogger("info"))
+		done <- doSync(context.Background(), "unknown.invalid/group", false, false, false, false, newProgressLogger("info"))
 	}()
 	select {
 	case err := <-done:

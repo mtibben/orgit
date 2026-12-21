@@ -47,11 +47,11 @@ func benchmarkGitlabPages(b *testing.B, knownTotal bool) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	gl := NewGitlabRepoProvider("git.example.org")
-	repos := make(chan RemoteRepo)
+	gl := newGitlabRepoProvider("git.example.org")
+	repos := make(chan remoteRepo)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := gl.ListReposByOrg(context.Background(), client, "team", true, repos); err != nil {
+		if err := gl.listReposByOrg(context.Background(), client, "team", true, repos); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -59,23 +59,23 @@ func benchmarkGitlabPages(b *testing.B, knownTotal bool) {
 
 type delayedProvider struct{ workspaceProvider }
 
-func (delayedProvider) GetRepo(context.Context, string) (RemoteRepo, error) {
+func (delayedProvider) getRepo(context.Context, string) (remoteRepo, error) {
 	time.Sleep(benchmarkLatency)
-	return RemoteRepo{}, ErrRepoNotFound
+	return remoteRepo{}, errRepoNotFound
 }
 
 func BenchmarkTidyLookups(b *testing.B) {
 	b.Setenv("ORGIT_WORKSPACE", b.TempDir())
-	group := MustParseRepoName("git.example.org/team")
+	group := mustParseRepoName("git.example.org/team")
 	for i := 0; i < 32; i++ {
-		dir := filepath.Join(group.LocalPathAbsolute(), fmt.Sprintf("old-%02d", i), ".git")
+		dir := filepath.Join(group.localPathAbsolute(), fmt.Sprintf("old-%02d", i), ".git")
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			b.Fatal(err)
 		}
 	}
-	repos := []RemoteRepo{remoteRepo("current")}
+	repos := []remoteRepo{testRemoteRepo("current")}
 	provider := &delayedProvider{}
-	ignore, logger := getIgnorePatterns(), NewProgressLogger("quiet")
+	ignore, logger := getIgnorePatterns(), newProgressLogger("quiet")
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		plan, err := planTidy(context.Background(), group, repos, provider, ignore, logger)

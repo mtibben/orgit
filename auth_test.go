@@ -214,7 +214,7 @@ func TestSyncCancelsCredentialLookup(t *testing.T) {
 	authHelper(t, "gh", "wait")
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	err := doSync(ctx, "github.com/team", false, false, false, false, NewProgressLogger("quiet"))
+	err := doSync(ctx, "github.com/team", false, false, false, false, newProgressLogger("quiet"))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected cancellation during credential lookup, got %v", err)
 	}
@@ -235,12 +235,12 @@ func TestGithubCLIOncePerSync(t *testing.T) {
 		return apiResponse(http.StatusNotFound, "{}"), nil
 	})
 	for i := 1; i <= 2; i++ {
-		p, err := RepoProviderFor("github.com/team")
+		p, err := repoProviderFor(context.Background(), "github.com/team")
 		if err != nil {
 			t.Fatal(err)
 		}
-		gh := p.(GithubRepoProvider)
-		if err := gh.ListReposByOrg(context.Background(), "team", true, make(chan RemoteRepo)); err != nil {
+		gh := p.(githubRepoProvider)
+		if err := gh.listReposByOrg(context.Background(), "team", true, make(chan remoteRepo)); err != nil {
 			t.Fatal(err)
 		}
 		var wg sync.WaitGroup
@@ -248,7 +248,7 @@ func TestGithubCLIOncePerSync(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if _, err := p.GetRepo(context.Background(), "team/project"); !errors.Is(err, ErrRepoNotFound) {
+				if _, err := p.getRepo(context.Background(), "team/project"); !errors.Is(err, errRepoNotFound) {
 					t.Errorf("unexpected lookup result: %v", err)
 				}
 			}()
@@ -274,7 +274,7 @@ func TestAPIRejectsCrossOriginRedirect(t *testing.T) {
 				followed = true
 				return apiResponse(http.StatusOK, `{"clone_url":"https://github.com/team/moved.git"}`), nil
 			})
-			_, err := NewGithubRepoProvider().GetRepo(context.Background(), "team/project")
+			_, err := newGithubRepoProvider().getRepo(context.Background(), "team/project")
 			allowed := target == "https://api.github.com/moved"
 			if followed != allowed || (err == nil) != allowed {
 				t.Fatalf("redirect followed = %v, error = %v", followed, err)
@@ -308,14 +308,14 @@ func TestRejectedAPIRedirectKeepsCredentialsPrivate(t *testing.T) {
 					resp.Header.Set("Location", tc.target)
 					return resp, nil
 				})
-				var p RepoProvider
+				var p repoProvider
 				if provider == "github" {
 					original := http.DefaultTransport
 					t.Cleanup(func() { http.DefaultTransport = original })
 					http.DefaultTransport = transport
-					p = NewGithubRepoProvider()
+					p = newGithubRepoProvider()
 				} else {
-					gl := NewGitlabRepoProvider("gitlab.com")
+					gl := newGitlabRepoProvider("gitlab.com")
 					client, err := newGitlabClient("test-token",
 						gitlab.WithHTTPClient(apiHTTPClient(transport)),
 						gitlab.WithCustomLogger(log.New(&debug, "", 0)),
@@ -326,7 +326,7 @@ func TestRejectedAPIRedirectKeepsCredentialsPrivate(t *testing.T) {
 					gl.client = client
 					p = gl
 				}
-				_, err := p.GetRepo(context.Background(), "team/project")
+				_, err := p.getRepo(context.Background(), "team/project")
 				if requests != tc.requests {
 					t.Errorf("got %d requests, want %d", requests, tc.requests)
 				}
@@ -346,7 +346,7 @@ func TestRejectedAPIRedirectKeepsCredentialsPrivate(t *testing.T) {
 
 func TestGitlabAPIAuthentication(t *testing.T) {
 	for _, token := range []string{"", "test-token"} {
-		gl := NewGitlabRepoProvider("git.example.org")
+		gl := newGitlabRepoProvider("git.example.org")
 		gl.authenticated = token != ""
 		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.Header.Values("Private-Token") != nil {
@@ -368,14 +368,14 @@ func TestGitlabAPIAuthentication(t *testing.T) {
 			t.Fatal(err)
 		}
 		gl.client = client
-		if err := gl.ListRepos(context.Background(), "team", true, make(chan RemoteRepo)); err != nil {
+		if err := gl.listRepos(context.Background(), "team", true, make(chan remoteRepo)); err != nil {
 			t.Fatal(err)
 		}
-		want := ErrRepoNotFound
+		want := errRepoNotFound
 		if !gl.authenticated {
 			want = errRepoVisibilityUnknown
 		}
-		if _, err := gl.GetRepo(context.Background(), "team/private"); !errors.Is(err, want) {
+		if _, err := gl.getRepo(context.Background(), "team/private"); !errors.Is(err, want) {
 			t.Fatalf("wrong visibility handling: %v", err)
 		}
 	}
@@ -395,15 +395,15 @@ func TestAPIRejectionDoesNotExposeTokenOrRetryAnonymously(t *testing.T) {
 			t.Cleanup(func() { http.DefaultTransport = original })
 			http.DefaultTransport = transport
 			t.Setenv("GH_TOKEN", token)
-			gl := NewGitlabRepoProvider("git.example.org")
+			gl := newGitlabRepoProvider("git.example.org")
 			client, err := newGitlabClient(token, gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 			if err != nil {
 				t.Fatal(err)
 			}
 			gl.client = client
 			gl.authenticated = true
-			for _, provider := range []RepoProvider{NewGithubRepoProvider(), gl} {
-				err := provider.ListRepos(context.Background(), "team", true, make(chan RemoteRepo))
+			for _, provider := range []repoProvider{newGithubRepoProvider(), gl} {
+				err := provider.listRepos(context.Background(), "team", true, make(chan remoteRepo))
 				if err == nil || strings.Contains(err.Error(), token) {
 					t.Errorf("%T did not report rejection safely", provider)
 				}
@@ -436,7 +436,7 @@ func TestGithubRedactsSpecializedAPIErrors(t *testing.T) {
 				}
 				return resp, nil
 			})
-			err := NewGithubRepoProvider().ListRepos(context.Background(), "team", true, make(chan RemoteRepo))
+			err := newGithubRepoProvider().listRepos(context.Background(), "team", true, make(chan remoteRepo))
 			if err == nil || strings.Contains(err.Error(), token) || !strings.Contains(err.Error(), "HTTP ") {
 				t.Fatal("expected an API error with status and no echoed token")
 			}
@@ -460,14 +460,14 @@ func TestTidyKeepsPrivateGitlabCheckoutWithoutCredentials(t *testing.T) {
 			return apiResponse(http.StatusBadRequest, "{}"), nil
 		}
 	})
-	gl := NewGitlabRepoProvider("git.example.org")
+	gl := newGitlabRepoProvider("git.example.org")
 	client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	gl.client = client
 	useProvider(t, gl)
-	if err := doSync(context.Background(), "git.example.org/team", false, false, false, true, NewProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), "git.example.org/team", false, false, false, true, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	checkFile(t, filepath.Join(private, "notes"), "keep")

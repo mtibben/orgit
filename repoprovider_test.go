@@ -28,7 +28,7 @@ func TestGitlabAPIHost(t *testing.T) {
 	authHome(t)
 	t.Setenv("GITLAB_HOST", "git.example.org")
 	t.Setenv("GITLAB_TOKEN", "test-token")
-	gl := NewGitlabRepoProvider("git.example.org")
+	gl := newGitlabRepoProvider("git.example.org")
 	if err := gl.initClient(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -41,9 +41,9 @@ func TestGitlabAPIHost(t *testing.T) {
 }
 
 func TestGitlabListingCancellation(t *testing.T) {
-	gl := NewGitlabRepoProvider("git.example.org")
-	for name, list := range map[string]func(context.Context, *gitlab.Client, string, bool, chan RemoteRepo) error{
-		"group": gl.ListReposByOrg, "user": gl.ListReposByUser,
+	gl := newGitlabRepoProvider("git.example.org")
+	for name, list := range map[string]func(context.Context, *gitlab.Client, string, bool, chan remoteRepo) error{
+		"group": gl.listReposByOrg, "user": gl.listReposByUser,
 	} {
 		t.Run(name, func(t *testing.T) {
 			started := make(chan struct{}, 3)
@@ -61,7 +61,7 @@ func TestGitlabListingCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			result := make(chan error, 1)
-			go func() { result <- list(ctx, client, "group", true, make(chan RemoteRepo)) }()
+			go func() { result <- list(ctx, client, "group", true, make(chan remoteRepo)) }()
 			for range 3 {
 				select {
 				case <-started:
@@ -102,12 +102,12 @@ func TestGitlabGroupPagination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gl := NewGitlabRepoProvider("git.example.org")
-	repos := make(chan RemoteRepo, 5)
-	if err := gl.ListReposByOrg(context.Background(), client, "group", true, repos); err != nil {
+	gl := newGitlabRepoProvider("git.example.org")
+	repos := make(chan remoteRepo, 5)
+	if err := gl.listReposByOrg(context.Background(), client, "group", true, repos); err != nil {
 		t.Fatal(err)
 	}
-	if len(repos) != 2 || (<-repos).RepoName.Path != "team/p1" || (<-repos).RepoName.Path != "team/p3" {
+	if len(repos) != 2 || (<-repos).name.path != "team/p1" || (<-repos).name.path != "team/p3" {
 		t.Error("expected only pages 1 and 3, in order")
 	}
 }
@@ -127,14 +127,14 @@ func TestGithubRepositoryDiscovery(t *testing.T) {
 		"clone_url":"https://github.com/team/project.git",
 		"default_branch":"trunk"
 	}`
-	want := RemoteRepo{
-		RepoName:      RepoName{Host: "github.com", Path: "team/project"},
-		CloneUrl:      "https://github.com/team/project.git",
-		DefaultBranch: "trunk",
+	want := remoteRepo{
+		name:          repoName{host: "github.com", path: "team/project"},
+		cloneURL:      "https://github.com/team/project.git",
+		defaultBranch: "trunk",
 	}
 	for _, kind := range []string{"orgs", "users"} {
 		t.Run(kind, func(t *testing.T) {
-			gh := NewGithubRepoProvider()
+			gh := newGithubRepoProvider()
 			gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				switch r.URL.Path {
 				case "/orgs/team":
@@ -157,8 +157,8 @@ func TestGithubRepositoryDiscovery(t *testing.T) {
 				t.Fatalf("unexpected request %s", r.URL)
 				return nil, nil
 			})})
-			repos := make(chan RemoteRepo, 2)
-			if err := gh.ListRepos(context.Background(), "team", false, repos); err != nil {
+			repos := make(chan remoteRepo, 2)
+			if err := gh.listRepos(context.Background(), "team", false, repos); err != nil {
 				t.Fatal(err)
 			}
 			if len(repos) != 1 {
@@ -167,7 +167,7 @@ func TestGithubRepositoryDiscovery(t *testing.T) {
 			if got := <-repos; got != want {
 				t.Errorf("list returned %+v, want %+v", got, want)
 			}
-			got, err := gh.GetRepo(context.Background(), "team/project")
+			got, err := gh.getRepo(context.Background(), "team/project")
 			if err != nil || got != want {
 				t.Errorf("lookup returned %+v, %v, want %+v", got, err, want)
 			}
@@ -178,19 +178,19 @@ func TestGithubRepositoryDiscovery(t *testing.T) {
 func TestGitHubLookupErrors(t *testing.T) {
 	for _, status := range []int{http.StatusNotFound, http.StatusForbidden, http.StatusInternalServerError} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			gh := NewGithubRepoProvider()
+			gh := newGithubRepoProvider()
 			gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				return apiResponse(status, "{}"), nil
 			})}).WithAuthToken("test-token")
-			_, err := gh.GetRepo(context.Background(), "team/project")
+			_, err := gh.getRepo(context.Background(), "team/project")
 			if status == http.StatusNotFound {
-				if !errors.Is(err, ErrRepoNotFound) {
-					t.Errorf("want ErrRepoNotFound, got %v", err)
+				if !errors.Is(err, errRepoNotFound) {
+					t.Errorf("want errRepoNotFound, got %v", err)
 				}
 				return
 			}
 			var apiErr *github.ErrorResponse
-			if errors.Is(err, ErrRepoNotFound) || !errors.As(err, &apiErr) || apiErr.Response.StatusCode != status {
+			if errors.Is(err, errRepoNotFound) || !errors.As(err, &apiErr) || apiErr.Response.StatusCode != status {
 				t.Errorf("want original HTTP %d error, got %v", status, err)
 			}
 		})
@@ -219,32 +219,32 @@ func TestGitlabUserFallbackAndLookup(t *testing.T) {
 			return nil, nil
 		}
 	})
-	gl := NewGitlabRepoProvider("git.example.org")
+	gl := newGitlabRepoProvider("git.example.org")
 	client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	gl.client = client
-	repos := make(chan RemoteRepo, 2)
-	if err := gl.ListRepos(context.Background(), "user", false, repos); err != nil {
+	repos := make(chan remoteRepo, 2)
+	if err := gl.listRepos(context.Background(), "user", false, repos); err != nil {
 		t.Fatal(err)
 	}
 	if len(repos) != 1 {
 		t.Fatalf("got %d repositories, want one enabled project", len(repos))
 	}
-	want := RemoteRepo{
-		RepoName:      RepoName{Host: "git.example.org", Path: "user/project"},
-		CloneUrl:      "https://git.example.org/user/project.git",
-		DefaultBranch: "main",
+	want := remoteRepo{
+		name:          repoName{host: "git.example.org", path: "user/project"},
+		cloneURL:      "https://git.example.org/user/project.git",
+		defaultBranch: "main",
 	}
 	if got := <-repos; got != want {
 		t.Errorf("list returned %+v, want %+v", got, want)
 	}
-	got, err := gl.GetRepo(context.Background(), "user/project")
+	got, err := gl.getRepo(context.Background(), "user/project")
 	if err != nil || got != want {
 		t.Errorf("lookup returned %+v, %v, want %+v", got, err, want)
 	}
-	if _, err := gl.GetRepo(context.Background(), "user/missing"); !errors.Is(err, errRepoVisibilityUnknown) {
+	if _, err := gl.getRepo(context.Background(), "user/missing"); !errors.Is(err, errRepoVisibilityUnknown) {
 		t.Errorf("anonymous lookup returned %v, want unknown visibility", err)
 	}
 }
@@ -264,28 +264,28 @@ func TestGitlabPartialGroupListingFails(t *testing.T) {
 		}
 		return apiResponse(http.StatusNotFound, "{}"), nil
 	})
-	gl := NewGitlabRepoProvider("git.example.org")
+	gl := newGitlabRepoProvider("git.example.org")
 	client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	gl.client = client
-	repos := make(chan RemoteRepo, 1)
-	err = gl.ListRepos(context.Background(), "team", true, repos)
+	repos := make(chan remoteRepo, 1)
+	err = gl.listRepos(context.Background(), "team", true, repos)
 	if !errors.Is(err, gitlab.ErrNotFound) || len(repos) != 1 {
 		t.Fatalf("expected a failed second page after one project, got %v and %d projects", err, len(repos))
 	}
 }
 
 func TestGitHubOrganizationLookupFailureStopsDiscovery(t *testing.T) {
-	gh := NewGithubRepoProvider()
+	gh := newGithubRepoProvider()
 	gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/orgs/team" {
 			t.Fatalf("unexpected fallback request %s", r.URL)
 		}
 		return apiResponse(http.StatusForbidden, "{}"), nil
 	})})
-	if err := gh.ListRepos(context.Background(), "team", true, make(chan RemoteRepo)); err == nil {
+	if err := gh.listRepos(context.Background(), "team", true, make(chan remoteRepo)); err == nil {
 		t.Fatal("expected the permission error to stop discovery")
 	}
 }

@@ -19,7 +19,7 @@ func TestGitlabEagerWithoutTotal(t *testing.T) {
 	defer cancel()
 	ahead := make(chan struct{}, 2)
 	stopped := make(chan struct{})
-	err := listGitlabProjects(ctx, make(chan RemoteRepo), func(ctx context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
+	err := listGitlabProjects(ctx, make(chan remoteRepo), func(ctx context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
 		switch page {
 		case 1, 2:
 			return nil, &gitlab.Response{NextPage: page + 1}, nil
@@ -72,7 +72,7 @@ func TestGitlabSpeculativeFailure(t *testing.T) {
 			defer cancel()
 			failed := make(chan struct{})
 			failure := errors.New("page 2 failed")
-			err := listGitlabProjects(ctx, make(chan RemoteRepo), func(ctx context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
+			err := listGitlabProjects(ctx, make(chan remoteRepo), func(ctx context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
 				switch page {
 				case 1:
 					select {
@@ -136,14 +136,14 @@ func TestGitlabPartialListingPreventsTidy(t *testing.T) {
 					return apiResponse(200, "[]"), nil
 				}
 			})
-			gl := NewGitlabRepoProvider("git.example.org")
+			gl := newGitlabRepoProvider("git.example.org")
 			client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 			if err != nil {
 				t.Fatal(err)
 			}
 			gl.client = client
 			useProvider(t, gl)
-			if err := doSync(context.Background(), "git.example.org/team", false, false, false, true, NewProgressLogger("quiet")); err == nil {
+			if err := doSync(context.Background(), "git.example.org/team", false, false, false, true, newProgressLogger("quiet")); err == nil {
 				t.Fatal("accepted incomplete listing")
 			}
 			checkFile(t, notes, "local")
@@ -164,7 +164,7 @@ func TestGitlabItemCountsAcrossPages(t *testing.T) {
 		{"first header missing", [3]int{0, 250, 249}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			repos := make(chan RemoteRepo, 3)
+			repos := make(chan remoteRepo, 3)
 			err := listGitlabProjects(context.Background(), repos, func(_ context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
 				if page > 3 {
 					return nil, nil, gitlab.ErrNotFound

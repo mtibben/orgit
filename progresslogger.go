@@ -16,13 +16,13 @@ import (
 const ansiSaveCursorPosition = "\033[s"
 const ansiClearLine = "\033[u\033[K"
 
-type ProgressLogger struct {
-	Printer             *Printer
-	WriterFor           func(localDir string) io.Writer
-	LogSyncedRepo       bool
-	LogExecCmd          bool
-	LogRealtimeProgress bool
-	LogInfo             bool
+type progressLogger struct {
+	printer             *syncPrinter
+	writerFor           func(localDir string) io.Writer
+	logSyncedRepo       bool
+	logExecCmd          bool
+	logRealtimeProgress bool
+	logInfo             bool
 
 	mu                       sync.Mutex
 	stats                    syncStats
@@ -30,39 +30,39 @@ type ProgressLogger struct {
 	stateProgressLineRunning bool
 }
 
-func NewProgressLogger(logLevel string) *ProgressLogger {
+func newProgressLogger(logLevel string) *progressLogger {
 	switch logLevel {
 	case "debug":
-		return &ProgressLogger{
-			Printer:    NewPrinter(os.Stderr),
-			LogExecCmd: true,
-			WriterFor: func(localDir string) io.Writer {
+		return &progressLogger{
+			printer:    newSyncPrinter(os.Stderr),
+			logExecCmd: true,
+			writerFor: func(localDir string) io.Writer {
 				return prefixer.New(os.Stderr, func() string {
 					return prefix(localDir)
 				})
 			},
-			LogInfo: true,
+			logInfo: true,
 		}
 	case "verbose":
-		return &ProgressLogger{
-			Printer:             NewPrinter(os.Stderr),
-			WriterFor:           func(localDir string) io.Writer { return io.Discard },
-			LogSyncedRepo:       true,
-			LogRealtimeProgress: true,
-			LogInfo:             true,
+		return &progressLogger{
+			printer:             newSyncPrinter(os.Stderr),
+			writerFor:           func(localDir string) io.Writer { return io.Discard },
+			logSyncedRepo:       true,
+			logRealtimeProgress: true,
+			logInfo:             true,
 		}
 
 	case "quiet":
-		return &ProgressLogger{
-			Printer:   NewPrinter(os.Stderr),
-			WriterFor: func(localDir string) io.Writer { return io.Discard },
+		return &progressLogger{
+			printer:   newSyncPrinter(os.Stderr),
+			writerFor: func(localDir string) io.Writer { return io.Discard },
 		}
 	default:
-		return &ProgressLogger{
-			Printer:             NewPrinter(os.Stderr),
-			WriterFor:           func(localDir string) io.Writer { return io.Discard },
-			LogRealtimeProgress: true,
-			LogInfo:             true,
+		return &progressLogger{
+			printer:             newSyncPrinter(os.Stderr),
+			writerFor:           func(localDir string) io.Writer { return io.Discard },
+			logRealtimeProgress: true,
+			logInfo:             true,
 		}
 	}
 }
@@ -72,9 +72,9 @@ func prefix(localDir string) string {
 	return color.HiBlackString("%s ", relDir)
 }
 
-func (p *ProgressLogger) EventExecCmd(cmd, dir string) {
-	if p.LogExecCmd {
-		w := p.WriterFor(dir)
+func (p *progressLogger) eventExecCmd(cmd, dir string) {
+	if p.logExecCmd {
+		w := p.writerFor(dir)
 		fmt.Fprintln(w, color.CyanString("+ %s", cmd))
 	}
 }
@@ -114,84 +114,84 @@ func (s syncStats) summary(status string) string {
 	return out.String()
 }
 
-func (p *ProgressLogger) AddTotalToProgress(n int) {
+func (p *progressLogger) addTotalToProgress(n int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stats.total += n
 	p.printProgressLine()
 }
 
-func (p *ProgressLogger) record(counter *int, outcome, localDir string) {
+func (p *progressLogger) record(counter *int, outcome, localDir string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	*counter++
-	if p.LogSyncedRepo {
-		p.info(outcome + " " + localDir)
+	if p.logSyncedRepo {
+		p.infoLocked(outcome + " " + localDir)
 		return
 	}
 	p.printProgressLine()
 }
 
-func (p *ProgressLogger) EventArchivedRepo(localDir string) {
+func (p *progressLogger) eventArchivedRepo(localDir string) {
 	p.record(&p.stats.archived, "archived", localDir)
 }
 
-func (p *ProgressLogger) EventSyncedRepoError(err error) {
+func (p *progressLogger) eventSyncedRepoError(err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stats.failed++
-	p.info(err.Error())
+	p.infoLocked(err.Error())
 }
 
-func (p *ProgressLogger) EventUpdatedRepo(localDir string) {
+func (p *progressLogger) eventUpdatedRepo(localDir string) {
 	p.record(&p.stats.updated, "updated", localDir)
 }
 
-func (p *ProgressLogger) EventSkippedRepo(localDir string) {
+func (p *progressLogger) eventSkippedRepo(localDir string) {
 	p.record(&p.stats.skipped, "skipped", localDir)
 }
 
-func (p *ProgressLogger) EventClonedRepo(localDir string) {
+func (p *progressLogger) eventClonedRepo(localDir string) {
 	p.record(&p.stats.cloned, "cloned", localDir)
 }
 
-func (p *ProgressLogger) EndProgressLine(status string) {
+func (p *progressLogger) endProgressLine(status string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.LogInfo {
+	if p.logInfo {
 		clear := ""
 		if p.stateProgressLineRunning {
 			clear = ansiClearLine
 		}
-		p.Printer.Print(clear, p.stats.summary(status))
+		p.printer.print(clear, p.stats.summary(status))
 	}
-	p.LogRealtimeProgress = false
+	p.logRealtimeProgress = false
 	p.stateProgressLineRunning = false
 	p.activity = ""
 }
 
-func (p *ProgressLogger) SetActivity(activity string) {
+func (p *progressLogger) setActivity(activity string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.activity = activity
 }
 
-func (p *ProgressLogger) ReportActivity(elapsed time.Duration) {
+func (p *progressLogger) reportActivity(elapsed time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.activity != "" {
-		p.info(fmt.Sprintf("%s (%s elapsed)", p.activity, elapsed.Round(time.Second)))
+		p.infoLocked(fmt.Sprintf("%s (%s elapsed)", p.activity, elapsed.Round(time.Second)))
 	}
 }
 
-func (p *ProgressLogger) Info(s string) {
+func (p *progressLogger) info(s string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.info(s)
+	p.infoLocked(s)
 }
 
-func (p *ProgressLogger) info(s string) {
-	if !p.LogInfo {
+func (p *progressLogger) infoLocked(s string) {
+	if !p.logInfo {
 		return
 	}
 
@@ -201,19 +201,19 @@ func (p *ProgressLogger) info(s string) {
 		firstChar = ansiClearLine
 		lastChar = ansiSaveCursorPosition
 	}
-	p.Printer.Printf("%s%s\n%s", firstChar, s, lastChar)
+	p.printer.printf("%s%s\n%s", firstChar, s, lastChar)
 	p.printProgressLine()
 }
 
-func (p *ProgressLogger) printProgressLine() {
-	if !p.LogRealtimeProgress {
+func (p *progressLogger) printProgressLine() {
+	if !p.logRealtimeProgress {
 		return
 	}
 	s := p.stats
 	total := s.total - s.skipped
 	if total == 0 {
 		if p.stateProgressLineRunning {
-			p.Printer.Print(ansiClearLine)
+			p.printer.print(ansiClearLine)
 			p.stateProgressLineRunning = false
 		}
 		return
@@ -237,5 +237,5 @@ func (p *ProgressLogger) printProgressLine() {
 	if len(details) > 0 {
 		line += " (" + strings.Join(details, ", ") + ")"
 	}
-	p.Printer.Print(firstChar, line)
+	p.printer.print(firstChar, line)
 }

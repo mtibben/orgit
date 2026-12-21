@@ -19,15 +19,15 @@ import (
 
 type workspaceProvider struct {
 	genericRepoProvider
-	repos     []RemoteRepo
+	repos     []remoteRepo
 	listErr   error
 	lookupErr error
-	renamed   map[string]RemoteRepo
+	renamed   map[string]remoteRepo
 }
 
-func (p *workspaceProvider) ListRepos(ctx context.Context, org string, includeArchived bool, repos chan RemoteRepo) error {
+func (p *workspaceProvider) listRepos(ctx context.Context, org string, includeArchived bool, repos chan remoteRepo) error {
 	for _, repo := range p.repos {
-		if !includeArchived && repo.IsArchived {
+		if !includeArchived && repo.isArchived {
 			continue
 		}
 		select {
@@ -39,17 +39,17 @@ func (p *workspaceProvider) ListRepos(ctx context.Context, org string, includeAr
 	return p.listErr
 }
 
-func (p *workspaceProvider) GetRepo(ctx context.Context, path string) (RemoteRepo, error) {
+func (p *workspaceProvider) getRepo(ctx context.Context, path string) (remoteRepo, error) {
 	if p.lookupErr != nil {
-		return RemoteRepo{}, p.lookupErr
+		return remoteRepo{}, p.lookupErr
 	}
 	if repo, ok := p.renamed[path]; ok {
 		return repo, nil
 	}
-	return RemoteRepo{}, ErrRepoNotFound
+	return remoteRepo{}, errRepoNotFound
 }
 
-func useWorkspaceProvider(t *testing.T, repos ...RemoteRepo) *workspaceProvider {
+func useWorkspaceProvider(t *testing.T, repos ...remoteRepo) *workspaceProvider {
 	t.Helper()
 	provider := &workspaceProvider{
 		genericRepoProvider: genericRepoProvider{prefix: "git.example.org/"},
@@ -59,43 +59,43 @@ func useWorkspaceProvider(t *testing.T, repos ...RemoteRepo) *workspaceProvider 
 	return provider
 }
 
-func useProvider(t *testing.T, provider RepoProvider) {
+func useProvider(t *testing.T, provider repoProvider) {
 	t.Helper()
-	previous := KnownGitProviders
-	t.Cleanup(func() { KnownGitProviders = previous })
-	KnownGitProviders = []RepoProvider{provider}
+	previous := knownGitProviders
+	t.Cleanup(func() { knownGitProviders = previous })
+	knownGitProviders = []repoProvider{provider}
 }
 
-func remoteRepo(name string) RemoteRepo {
-	repo := RepoName{Host: "git.example.org", Path: "team/" + name}
-	return RemoteRepo{RepoName: repo, CloneUrl: repo.GitUrl(), DefaultBranch: "trunk"}
+func testRemoteRepo(name string) remoteRepo {
+	repo := repoName{host: "git.example.org", path: "team/" + name}
+	return remoteRepo{name: repo, cloneURL: repo.gitURL(), defaultBranch: "trunk"}
 }
 
 func TestSyncWorkspace(t *testing.T) {
 	workspace := gitWorkspace(t)
-	project := remoteRepo("project")
-	remote := localRemote(t, project.CloneUrl)
-	archived := remoteRepo("archived")
-	archived.IsArchived = true
-	absent := remoteRepo("never-cloned")
-	absent.IsArchived = true
-	ignored := remoteRepo("ignored")
+	project := testRemoteRepo("project")
+	remote := localRemote(t, project.cloneURL)
+	archived := testRemoteRepo("archived")
+	archived.isArchived = true
+	absent := testRemoteRepo("never-cloned")
+	absent.isArchived = true
+	ignored := testRemoteRepo("ignored")
 	useWorkspaceProvider(t, project, archived, absent, ignored)
-	writeFile(t, filepath.Join(workspace, ".orgitignore"), ignored.RepoName.String()+"\n")
-	writeFile(t, filepath.Join(archived.RepoName.LocalPathAbsolute(), "notes"), "keep")
+	writeFile(t, filepath.Join(workspace, ".orgitignore"), ignored.name.String()+"\n")
+	writeFile(t, filepath.Join(archived.name.localPathAbsolute(), "notes"), "keep")
 
 	var output bytes.Buffer
-	logger := NewProgressLogger("verbose")
-	logger.Printer = NewPrinter(&output)
+	logger := newProgressLogger("verbose")
+	logger.printer = newSyncPrinter(&output)
 	if err := doSync(context.Background(), "https://git.example.org/team", true, true, true, false, logger); err != nil {
 		t.Fatal(err)
 	}
-	dir := project.RepoName.LocalPathAbsolute()
+	dir := project.name.localPathAbsolute()
 	checkFile(t, filepath.Join(dir, "tracked"), "original")
-	checkFile(t, filepath.Join(workspace, ".archive", archived.RepoName.String(), "notes"), "keep")
-	checkAbsent(t, archived.RepoName.LocalPathAbsolute())
-	checkAbsent(t, absent.RepoName.LocalPathAbsolute())
-	checkAbsent(t, ignored.RepoName.LocalPathAbsolute())
+	checkFile(t, filepath.Join(workspace, ".archive", archived.name.String(), "notes"), "keep")
+	checkAbsent(t, archived.name.localPathAbsolute())
+	checkAbsent(t, absent.name.localPathAbsolute())
+	checkAbsent(t, ignored.name.localPathAbsolute())
 	for _, want := range []string{"Listing repositories from git.example.org/team", "cloned " + dir, "Sync complete: 2 repositories\n  1 cloned\n  1 archived\n"} {
 		if !strings.Contains(output.String(), want) {
 			t.Errorf("missing %q in %q", want, output.String())
@@ -104,11 +104,11 @@ func TestSyncWorkspace(t *testing.T) {
 
 	writeFile(t, filepath.Join(remote, "tracked"), "updated")
 	git(t, remote, "commit", "-am", "new version")
-	if err := doSync(context.Background(), "git.example.org/team", false, false, false, false, NewProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), "git.example.org/team", false, false, false, false, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	checkFile(t, filepath.Join(dir, "tracked"), "original")
-	if err := doSync(context.Background(), "git.example.org/team", false, true, false, false, NewProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), "git.example.org/team", false, true, false, false, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	checkFile(t, filepath.Join(dir, "tracked"), "updated")
@@ -126,16 +126,16 @@ func TestSyncSummaryWithDisabledOperations(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gitWorkspace(t)
-			existing, missing := remoteRepo("existing"), remoteRepo("missing")
+			existing, missing := testRemoteRepo("existing"), testRemoteRepo("missing")
 			useWorkspaceProvider(t, existing, missing)
-			localRemote(t, existing.CloneUrl)
-			localRemote(t, missing.CloneUrl)
-			if err := getProject(t, mustParseGitRepo(existing.CloneUrl), false); err != nil {
+			localRemote(t, existing.cloneURL)
+			localRemote(t, missing.cloneURL)
+			if err := getProject(t, mustParseGitRepo(existing.cloneURL), false); err != nil {
 				t.Fatal(err)
 			}
 			var out bytes.Buffer
-			logger := NewProgressLogger("info")
-			logger.Printer = NewPrinter(&out)
+			logger := newProgressLogger("info")
+			logger.printer = newSyncPrinter(&out)
 			if err := doSync(context.Background(), "git.example.org/team", tc.clone, tc.update, false, false, logger); err != nil {
 				t.Fatal(err)
 			}
@@ -164,8 +164,8 @@ func TestSyncSummaryWithoutWork(t *testing.T) {
 			provider := useWorkspaceProvider(t)
 			provider.listErr = tc.listErr
 			var out bytes.Buffer
-			logger := NewProgressLogger("info")
-			logger.Printer = NewPrinter(&out)
+			logger := newProgressLogger("info")
+			logger.printer = newSyncPrinter(&out)
 			err := doSync(context.Background(), "git.example.org/team", true, true, true, true, logger)
 			if !errors.Is(err, tc.listErr) || !strings.HasSuffix(out.String(), tc.want) {
 				t.Errorf("unexpected result: %v, output %q", err, out.String())
@@ -179,15 +179,15 @@ func TestCancelledWorkerIsUnfinished(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var out bytes.Buffer
-	logger := NewProgressLogger("info")
-	logger.Printer = NewPrinter(&out)
-	workers := NewSyncReposWorkerPool(ctx, true, true, true, logger)
+	logger := newProgressLogger("info")
+	logger.printer = newSyncPrinter(&out)
+	workers := newSyncReposWorkerPool(ctx, true, true, true, logger)
 	cancel()
-	workers.submit(remoteRepo("pending"))
-	if err := workers.Wait(); !errors.Is(err, context.Canceled) {
+	workers.submit(testRemoteRepo("pending"))
+	if err := workers.wait(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
-	logger.EndProgressLine("cancelled")
+	logger.endProgressLine("cancelled")
 	if !strings.HasSuffix(out.String(), "Sync cancelled: 1 repository\n  1 unfinished\n") {
 		t.Errorf("unexpected cancellation summary: %q", out.String())
 	}
@@ -197,12 +197,12 @@ func TestSyncAbsentArchiveNeverCountsAsWork(t *testing.T) {
 	for _, tidy := range []bool{false, true} {
 		t.Run(fmt.Sprintf("tidy=%t", tidy), func(t *testing.T) {
 			t.Setenv("ORGIT_WORKSPACE", t.TempDir())
-			absent := remoteRepo("absent")
-			absent.IsArchived = true
+			absent := testRemoteRepo("absent")
+			absent.isArchived = true
 			useWorkspaceProvider(t, absent)
 			var out bytes.Buffer
-			logger := NewProgressLogger("info")
-			logger.Printer = NewPrinter(&out)
+			logger := newProgressLogger("info")
+			logger.printer = newSyncPrinter(&out)
 			if err := doSync(context.Background(), "git.example.org/team", true, true, true, tidy, logger); err != nil {
 				t.Fatal(err)
 			}
@@ -218,17 +218,17 @@ func TestCancelledSyncExcludesAbsentArchive(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var out bytes.Buffer
-	logger := NewProgressLogger("info")
-	logger.Printer = NewPrinter(&out)
-	workers := NewSyncReposWorkerPool(ctx, true, true, true, logger)
-	absent := remoteRepo("absent")
-	absent.IsArchived = true
+	logger := newProgressLogger("info")
+	logger.printer = newSyncPrinter(&out)
+	workers := newSyncReposWorkerPool(ctx, true, true, true, logger)
+	absent := testRemoteRepo("absent")
+	absent.isArchived = true
 	cancel()
 	workers.submit(absent)
-	if err := workers.Wait(); err != nil {
+	if err := workers.wait(); err != nil {
 		t.Errorf("unexpected work for absent archive: %v", err)
 	}
-	logger.EndProgressLine("cancelled")
+	logger.endProgressLine("cancelled")
 	if got := out.String(); got != "Sync cancelled: 0 repositories\n" {
 		t.Errorf("unexpected cancellation summary: %q", got)
 	}
@@ -236,26 +236,26 @@ func TestCancelledSyncExcludesAbsentArchive(t *testing.T) {
 
 func TestCancelledTidyCountsWorkBeyondPoolLimit(t *testing.T) {
 	w := gitWorkspace(t)
-	const count = SyncWorkerPoolSize + 3
+	const count = syncWorkerPoolSize + 3
 	provider := useWorkspaceProvider(t)
 	for i := range count {
-		provider.repos = append(provider.repos, remoteRepo(fmt.Sprintf("project-%d", i)))
+		provider.repos = append(provider.repos, testRemoteRepo(fmt.Sprintf("project-%d", i)))
 	}
-	absent := remoteRepo("absent")
-	absent.IsArchived = true
-	provider.repos = append(provider.repos, absent, remoteRepo("ignored"))
+	absent := testRemoteRepo("absent")
+	absent.isArchived = true
+	provider.repos = append(provider.repos, absent, testRemoteRepo("ignored"))
 	writeFile(t, filepath.Join(w, ".orgitignore"), "git.example.org/team/ignored\n")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var out bytes.Buffer
-	logger := NewProgressLogger("info")
-	logger.Printer = NewPrinter(&out)
+	logger := newProgressLogger("info")
+	logger.printer = newSyncPrinter(&out)
 	// Hold each worker before it starts Git. Cancel when the pool fills,
 	// leaving more repositories in the plan than can have been submitted.
 	var started atomic.Int32
-	logger.WriterFor = func(string) io.Writer {
-		if started.Add(1) == SyncWorkerPoolSize {
+	logger.writerFor = func(string) io.Writer {
+		if started.Add(1) == syncWorkerPoolSize {
 			cancel()
 		}
 		<-ctx.Done()
@@ -273,20 +273,20 @@ func TestCancelledTidyCountsWorkBeyondPoolLimit(t *testing.T) {
 
 func TestTidyCountsArchiveAfterRename(t *testing.T) {
 	w := gitWorkspace(t)
-	current := remoteRepo("current")
-	current.IsArchived = true
+	current := testRemoteRepo("current")
+	current.isArchived = true
 	provider := useWorkspaceProvider(t, current)
-	provider.renamed = map[string]RemoteRepo{"team/old": current}
-	old := remoteRepo("old").RepoName.LocalPathAbsolute()
+	provider.renamed = map[string]remoteRepo{"team/old": current}
+	old := testRemoteRepo("old").name.localPathAbsolute()
 	git(t, w, "init", old)
 	writeFile(t, filepath.Join(old, "notes"), "keep")
 	var out bytes.Buffer
-	logger := NewProgressLogger("info")
-	logger.Printer = NewPrinter(&out)
+	logger := newProgressLogger("info")
+	logger.printer = newSyncPrinter(&out)
 	if err := doSync(context.Background(), "git.example.org/team", true, true, true, true, logger); err != nil {
 		t.Fatal(err)
 	}
-	checkFile(t, filepath.Join(w, ".archive", current.RepoName.String(), "notes"), "keep")
+	checkFile(t, filepath.Join(w, ".archive", current.name.String(), "notes"), "keep")
 	if !strings.HasSuffix(out.String(), "Sync complete: 1 repository\n  1 archived\n") {
 		t.Errorf("unexpected summary after rename: %q", out.String())
 	}
@@ -294,12 +294,12 @@ func TestTidyCountsArchiveAfterRename(t *testing.T) {
 
 func TestSyncSummarySkipsEmptyRepository(t *testing.T) {
 	w := gitWorkspace(t)
-	repo := remoteRepo("empty")
+	repo := testRemoteRepo("empty")
 	useWorkspaceProvider(t, repo)
 	remote := t.TempDir()
 	git(t, remote, "init", "--bare")
-	git(t, w, "config", "--global", "url."+remote+".insteadOf", repo.CloneUrl)
-	url := mustParseGitRepo(repo.CloneUrl)
+	git(t, w, "config", "--global", "url."+remote+".insteadOf", repo.cloneURL)
+	url := mustParseGitRepo(repo.cloneURL)
 	if err := getProject(t, url, false); err != nil {
 		t.Fatal(err)
 	}
@@ -307,8 +307,8 @@ func TestSyncSummarySkipsEmptyRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	logger := NewProgressLogger("info")
-	logger.Printer = NewPrinter(&out)
+	logger := newProgressLogger("info")
+	logger.printer = newSyncPrinter(&out)
 	if err := doSync(context.Background(), "git.example.org/team", true, true, false, false, logger); err != nil {
 		t.Fatal(err)
 	}
@@ -319,16 +319,16 @@ func TestSyncSummarySkipsEmptyRepository(t *testing.T) {
 
 func TestSyncArchiveConflictPreservesBothCopies(t *testing.T) {
 	workspace := gitWorkspace(t)
-	repo := remoteRepo("old")
-	repo.IsArchived = true
+	repo := testRemoteRepo("old")
+	repo.isArchived = true
 	useWorkspaceProvider(t, repo)
-	source := filepath.Join(repo.RepoName.LocalPathAbsolute(), "notes")
-	destination := filepath.Join(workspace, ".archive", repo.RepoName.String(), "notes")
+	source := filepath.Join(repo.name.localPathAbsolute(), "notes")
+	destination := filepath.Join(workspace, ".archive", repo.name.String(), "notes")
 	writeFile(t, source, "local")
 	writeFile(t, destination, "previous archive")
 	var out bytes.Buffer
-	logger := NewProgressLogger("info")
-	logger.Printer = NewPrinter(&out)
+	logger := newProgressLogger("info")
+	logger.printer = newSyncPrinter(&out)
 	err := doSync(context.Background(), "git.example.org/team", false, false, true, false, logger)
 	if err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("expected archive conflict, got %v", err)
@@ -343,8 +343,8 @@ func TestSyncArchiveConflictPreservesBothCopies(t *testing.T) {
 func TestSyncTidy(t *testing.T) {
 	workspace := gitWorkspace(t)
 	team := filepath.Join(workspace, "git.example.org", "team")
-	provider := useWorkspaceProvider(t, remoteRepo("group/current"))
-	provider.renamed = map[string]RemoteRepo{"team/old-name": remoteRepo("new-name")}
+	provider := useWorkspaceProvider(t, testRemoteRepo("group/current"))
+	provider.renamed = map[string]remoteRepo{"team/old-name": testRemoteRepo("new-name")}
 	for _, repo := range []string{"group/current", "old-name", "removed"} {
 		git(t, workspace, "init", filepath.Join(team, repo))
 		writeFile(t, filepath.Join(team, repo, "notes"), repo)
@@ -352,7 +352,7 @@ func TestSyncTidy(t *testing.T) {
 	writeFile(t, filepath.Join(team, "loose.txt"), "loose file")
 	writeFile(t, filepath.Join(team, "extra", "file"), "extra file")
 
-	err := doSync(context.Background(), "git.example.org/team", false, false, false, true, NewProgressLogger("quiet"))
+	err := doSync(context.Background(), "git.example.org/team", false, false, false, true, newProgressLogger("quiet"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestSyncTidy(t *testing.T) {
 func TestTidyGitHubLookups(t *testing.T) {
 	w := gitWorkspace(t)
 	localRemote(t, "https://github.com/team/current.git")
-	gh := NewGithubRepoProvider()
+	gh := newGithubRepoProvider()
 	gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
 		case "/orgs/team":
@@ -391,7 +391,7 @@ func TestTidyGitHubLookups(t *testing.T) {
 		writeFile(t, filepath.Join(team, name, "notes"), name)
 	}
 
-	if err := doSync(context.Background(), "github.com/team", true, false, false, true, NewProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), "github.com/team", true, false, false, true, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	checkFile(t, filepath.Join(team, "current/tracked"), "original")
@@ -406,7 +406,7 @@ func TestTidyGitHubLookups(t *testing.T) {
 func TestTidyPreservesPrivateCheckoutOnAnonymousGitHubLookup(t *testing.T) {
 	w := gitWorkspace(t)
 	localRemote(t, "https://github.com/team/public.git")
-	gh := NewGithubRepoProvider()
+	gh := newGithubRepoProvider()
 	gh.client = github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
 		case "/orgs/team":
@@ -426,7 +426,7 @@ func TestTidyPreservesPrivateCheckoutOnAnonymousGitHubLookup(t *testing.T) {
 	git(t, w, "init", private)
 	writeFile(t, filepath.Join(private, "notes"), "local changes")
 	writeFile(t, filepath.Join(team, "loose"), "loose file")
-	if err := doSync(context.Background(), "github.com/team", true, false, false, true, NewProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), "github.com/team", true, false, false, true, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	checkFile(t, filepath.Join(private, "notes"), "local changes")
@@ -437,13 +437,13 @@ func TestTidyPreservesPrivateCheckoutOnAnonymousGitHubLookup(t *testing.T) {
 
 func TestTidyCaseOnlyRename(t *testing.T) {
 	w := gitWorkspace(t)
-	old, current := remoteRepo("project"), remoteRepo("Project")
+	old, current := testRemoteRepo("project"), testRemoteRepo("Project")
 	provider := useWorkspaceProvider(t, current)
-	provider.renamed = map[string]RemoteRepo{old.RepoName.Path: current}
-	src, dst := old.RepoName.LocalPathAbsolute(), current.RepoName.LocalPathAbsolute()
+	provider.renamed = map[string]remoteRepo{old.name.path: current}
+	src, dst := old.name.localPathAbsolute(), current.name.localPathAbsolute()
 	git(t, w, "init", src)
 	writeFile(t, filepath.Join(src, "notes"), "local changes")
-	if err := doSync(context.Background(), "git.example.org/team", true, false, false, true, NewProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), "git.example.org/team", true, false, false, true, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	// Stat of either spelling succeeds on a case-insensitive volume.
@@ -482,29 +482,29 @@ func TestSyncProtectsMainCheckoutWithLinkedWorktrees(t *testing.T) {
 	for _, kind := range []string{"rename", "trash", "archive"} {
 		t.Run(kind, func(t *testing.T) {
 			w := gitWorkspace(t)
-			old, current := remoteRepo("former/old"), remoteRepo("current")
-			localRemote(t, current.CloneUrl)
+			old, current := testRemoteRepo("former/old"), testRemoteRepo("current")
+			localRemote(t, current.cloneURL)
 			provider := useWorkspaceProvider(t, current)
 			switch kind {
 			case "rename":
-				provider.renamed = map[string]RemoteRepo{old.RepoName.Path: current}
+				provider.renamed = map[string]remoteRepo{old.name.path: current}
 			case "archive":
-				old.IsArchived = true
+				old.isArchived = true
 				provider.repos = append(provider.repos, old)
 			}
-			src := old.RepoName.LocalPathAbsolute()
+			src := old.name.localPathAbsolute()
 			git(t, w, "init", src)
 			git(t, src, "commit", "--allow-empty", "-m", "initial")
 			linked := filepath.Join(t.TempDir(), "linked")
 			git(t, src, "worktree", "add", "--detach", linked)
 			head := git(t, linked, "rev-parse", "HEAD")
 
-			err := doSync(context.Background(), "git.example.org/team", true, false, true, true, NewProgressLogger("quiet"))
+			err := doSync(context.Background(), "git.example.org/team", true, false, true, true, newProgressLogger("quiet"))
 			if err == nil || !strings.Contains(err.Error(), "linked worktree") {
 				t.Fatalf("expected worktree conflict, got %v", err)
 			}
 			if kind == "rename" {
-				checkAbsent(t, current.RepoName.LocalPathAbsolute())
+				checkAbsent(t, current.name.localPathAbsolute())
 			}
 			checkAbsent(t, filepath.Join(w, ".trash"))
 			checkAbsent(t, filepath.Join(w, ".archive"))
@@ -517,23 +517,23 @@ func TestSyncProtectsMainCheckoutWithLinkedWorktrees(t *testing.T) {
 
 func TestSyncChildGlobDoesNotIgnoreParentRepos(t *testing.T) {
 	w := gitWorkspace(t)
-	current, nested := remoteRepo("current"), remoteRepo("sub/project")
-	localRemote(t, current.CloneUrl)
-	provider := useWorkspaceProvider(t, current, nested, remoteRepo("excluded"))
+	current, nested := testRemoteRepo("current"), testRemoteRepo("sub/project")
+	localRemote(t, current.cloneURL)
+	provider := useWorkspaceProvider(t, current, nested, testRemoteRepo("excluded"))
 	writeFile(t, filepath.Join(w, ".orgitignore"), "git.example.org/team/*/*\nexcluded/\n")
-	if err := doSync(context.Background(), "git.example.org/team", true, false, false, false, NewProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), "git.example.org/team", true, false, false, false, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	team := filepath.Join(w, "git.example.org/team")
 	checkFile(t, filepath.Join(team, "current/tracked"), "original")
-	checkAbsent(t, nested.RepoName.LocalPathAbsolute())
+	checkAbsent(t, nested.name.localPathAbsolute())
 	checkAbsent(t, filepath.Join(team, "excluded"))
 
-	provider.renamed = map[string]RemoteRepo{"team/old": remoteRepo("new")}
+	provider.renamed = map[string]remoteRepo{"team/old": testRemoteRepo("new")}
 	for _, name := range []string{"old", "sub/project", "excluded", "removed"} {
 		git(t, w, "init", filepath.Join(team, name))
 	}
-	if err := doSync(context.Background(), "git.example.org/team", false, false, false, true, NewProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), "git.example.org/team", false, false, false, true, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"new", "sub/project", "excluded"} {
@@ -554,7 +554,7 @@ func TestSyncSkipsTidyAfterIncompleteListing(t *testing.T) {
 			workspace := gitWorkspace(t)
 			notes := filepath.Join(workspace, "git.example.org/team/local/notes")
 			writeFile(t, notes, "keep")
-			provider := useWorkspaceProvider(t, remoteRepo("first"))
+			provider := useWorkspaceProvider(t, testRemoteRepo("first"))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if cause == context.Canceled {
@@ -562,7 +562,7 @@ func TestSyncSkipsTidyAfterIncompleteListing(t *testing.T) {
 			} else {
 				provider.listErr = cause
 			}
-			err := doSync(ctx, "git.example.org/team", false, false, false, true, NewProgressLogger("quiet"))
+			err := doSync(ctx, "git.example.org/team", false, false, false, true, newProgressLogger("quiet"))
 			if !errors.Is(err, cause) {
 				t.Fatalf("got %v, want %v", err, cause)
 			}
@@ -574,18 +574,18 @@ func TestSyncSkipsTidyAfterIncompleteListing(t *testing.T) {
 
 func TestSyncReportsFailedJobsAndFinishesOtherWork(t *testing.T) {
 	workspace := gitWorkspace(t)
-	locked := remoteRepo("locked")
-	archived := remoteRepo("old")
-	archived.IsArchived = true
-	missing := remoteRepo("missing")
+	locked := testRemoteRepo("locked")
+	archived := testRemoteRepo("old")
+	archived.isArchived = true
+	missing := testRemoteRepo("missing")
 	useWorkspaceProvider(t, locked, archived, missing)
-	lock := filepath.Join(locked.RepoName.LocalPathAbsolute(), ".git/index.lock")
+	lock := filepath.Join(locked.name.localPathAbsolute(), ".git/index.lock")
 	writeFile(t, lock, "busy")
-	writeFile(t, filepath.Join(archived.RepoName.LocalPathAbsolute(), "notes"), "keep")
+	writeFile(t, filepath.Join(archived.name.localPathAbsolute(), "notes"), "keep")
 
 	var out bytes.Buffer
-	logger := NewProgressLogger("info")
-	logger.Printer = NewPrinter(&out)
+	logger := newProgressLogger("info")
+	logger.printer = newSyncPrinter(&out)
 	err := runUntilInterrupted(context.Background(), logger, func(ctx context.Context) error {
 		// The missing repository has no local URL rewrite. Git rejects HTTPS
 		// before trying the network because only file transport is enabled.
@@ -600,39 +600,39 @@ func TestSyncReportsFailedJobsAndFinishesOtherWork(t *testing.T) {
 		}
 	}
 	checkFile(t, lock, "busy")
-	checkAbsent(t, missing.RepoName.LocalPathAbsolute())
-	checkFile(t, filepath.Join(workspace, ".archive", archived.RepoName.String(), "notes"), "keep")
+	checkAbsent(t, missing.name.localPathAbsolute())
+	checkFile(t, filepath.Join(workspace, ".archive", archived.name.String(), "notes"), "keep")
 }
 
 func TestTidyReusesCheckoutBeforeCloning(t *testing.T) {
 	workspace := gitWorkspace(t)
-	old := remoteRepo("former/old")
-	current := remoteRepo("group/current")
-	remote := localRemote(t, current.CloneUrl)
-	git(t, remote, "config", "--global", "--add", "url."+remote+".insteadOf", old.CloneUrl)
-	if err := getProject(t, mustParseGitRepo(old.CloneUrl), false); err != nil {
+	old := testRemoteRepo("former/old")
+	current := testRemoteRepo("group/current")
+	remote := localRemote(t, current.cloneURL)
+	git(t, remote, "config", "--global", "--add", "url."+remote+".insteadOf", old.cloneURL)
+	if err := getProject(t, mustParseGitRepo(old.cloneURL), false); err != nil {
 		t.Fatal(err)
 	}
-	src, dst := old.RepoName.LocalPathAbsolute(), current.RepoName.LocalPathAbsolute()
+	src, dst := old.name.localPathAbsolute(), current.name.localPathAbsolute()
 	git(t, src, "branch", "local-only")
 	writeFile(t, filepath.Join(src, "notes"), "local notes")
 	provider := useWorkspaceProvider(t, current)
-	provider.renamed = map[string]RemoteRepo{old.RepoName.Path: current}
+	provider.renamed = map[string]remoteRepo{old.name.path: current}
 
-	if err := doSync(context.Background(), "git.example.org/team", true, true, true, true, NewProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), "git.example.org/team", true, true, true, true, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	checkAbsent(t, src)
 	if got := git(t, dst, "branch", "--list", "local-only"); got != "local-only" {
 		t.Errorf("missing local branch after rename: %q", got)
 	}
-	if got := git(t, dst, "config", "remote.origin.url"); got != current.CloneUrl {
-		t.Errorf("origin = %q, want %q", got, current.CloneUrl)
+	if got := git(t, dst, "config", "remote.origin.url"); got != current.cloneURL {
+		t.Errorf("origin = %q, want %q", got, current.cloneURL)
 	}
 	if got := git(t, dst, "show", "stash^3:notes"); got != "local notes" {
 		t.Errorf("lost local stash: %q", got)
 	}
-	checkAbsent(t, filepath.Join(workspace, ".trash", old.RepoName.String()))
+	checkAbsent(t, filepath.Join(workspace, ".trash", old.name.String()))
 }
 
 func TestTidySkipsEmptyListings(t *testing.T) {
@@ -642,18 +642,18 @@ func TestTidySkipsEmptyListings(t *testing.T) {
 			provider := useWorkspaceProvider(t)
 			switch kind {
 			case "all ignored":
-				provider.repos = []RemoteRepo{remoteRepo("ignored")}
+				provider.repos = []remoteRepo{testRemoteRepo("ignored")}
 				writeFile(t, filepath.Join(w, ".orgitignore"), "git.example.org/team/ignored\n")
 			case "outside group":
-				provider.repos = []RemoteRepo{remoteRepo("elsewhere")}
-				provider.repos[0].RepoName.Path = "other/repo"
-				provider.repos[0].CloneUrl = provider.repos[0].RepoName.GitUrl()
+				provider.repos = []remoteRepo{testRemoteRepo("elsewhere")}
+				provider.repos[0].name.path = "other/repo"
+				provider.repos[0].cloneURL = provider.repos[0].name.gitURL()
 			}
 			notes := filepath.Join(w, "git.example.org/team/local/notes")
 			writeFile(t, notes, "keep")
 			var out bytes.Buffer
-			logger := NewProgressLogger("info")
-			logger.Printer = NewPrinter(&out)
+			logger := newProgressLogger("info")
+			logger.printer = newSyncPrinter(&out)
 			if err := doSync(context.Background(), "git.example.org/team", false, false, true, true, logger); err != nil {
 				t.Fatal(err)
 			}
@@ -670,21 +670,21 @@ func TestTidyConflictsPreserveBothCopies(t *testing.T) {
 	for _, kind := range []string{"rename", "trash"} {
 		t.Run(kind, func(t *testing.T) {
 			w := gitWorkspace(t)
-			current := remoteRepo("current")
+			current := testRemoteRepo("current")
 			provider := useWorkspaceProvider(t, current)
 			src := filepath.Join(w, "git.example.org/team/old")
 			dest := filepath.Join(w, ".trash/git.example.org/team/old")
 			if kind == "rename" {
-				provider.renamed = map[string]RemoteRepo{"team/old": current}
+				provider.renamed = map[string]remoteRepo{"team/old": current}
 				git(t, w, "init", src)
 				src = filepath.Join(src, "notes")
-				dest = filepath.Join(current.RepoName.LocalPathAbsolute(), "notes")
+				dest = filepath.Join(current.name.localPathAbsolute(), "notes")
 			}
 			earlier := filepath.Join(w, "git.example.org/team/a-first")
 			writeFile(t, earlier, "also keep")
 			writeFile(t, src, "original")
 			writeFile(t, dest, "existing")
-			err := doSync(context.Background(), "git.example.org/team", false, false, true, true, NewProgressLogger("quiet"))
+			err := doSync(context.Background(), "git.example.org/team", false, false, true, true, newProgressLogger("quiet"))
 			if err == nil || !strings.Contains(err.Error(), "already exists") {
 				t.Fatalf("expected conflict, got %v", err)
 			}
@@ -697,23 +697,23 @@ func TestTidyConflictsPreserveBothCopies(t *testing.T) {
 
 func TestTidyFirstSyncAndIgnoredPaths(t *testing.T) {
 	w := gitWorkspace(t)
-	project := remoteRepo("project")
-	localRemote(t, project.CloneUrl)
-	ignored := remoteRepo("local/ignored")
+	project := testRemoteRepo("project")
+	localRemote(t, project.cloneURL)
+	ignored := testRemoteRepo("local/ignored")
 	useWorkspaceProvider(t, project, ignored)
-	writeFile(t, filepath.Join(w, ".orgitignore"), ignored.RepoName.String()+"/\n")
-	if err := doSync(context.Background(), "git.example.org/team", true, true, true, true, NewProgressLogger("quiet")); err != nil {
+	writeFile(t, filepath.Join(w, ".orgitignore"), ignored.name.String()+"/\n")
+	if err := doSync(context.Background(), "git.example.org/team", true, true, true, true, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
-	checkFile(t, filepath.Join(project.RepoName.LocalPathAbsolute(), "tracked"), "original")
-	checkAbsent(t, ignored.RepoName.LocalPathAbsolute())
+	checkFile(t, filepath.Join(project.name.localPathAbsolute(), "tracked"), "original")
+	checkAbsent(t, ignored.name.localPathAbsolute())
 
 	team := filepath.Join(w, "git.example.org/team")
-	git(t, w, "init", ignored.RepoName.LocalPathAbsolute())
+	git(t, w, "init", ignored.name.localPathAbsolute())
 	writeFile(t, filepath.Join(team, "local/ignored/notes"), "keep")
 	writeFile(t, filepath.Join(team, "local/worktree/.git"), "gitdir: elsewhere")
 	writeFile(t, filepath.Join(team, "local/extra"), "loose")
-	if err := doSync(context.Background(), "git.example.org/team", true, false, true, true, NewProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), "git.example.org/team", true, false, true, true, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	checkFile(t, filepath.Join(team, "local/ignored/notes"), "keep")
@@ -725,7 +725,7 @@ func TestTidySkipsTrashOnFailure(t *testing.T) {
 	for _, stage := range []string{"lookup", "clone", "update"} {
 		t.Run(stage, func(t *testing.T) {
 			w := gitWorkspace(t)
-			current := remoteRepo("current")
+			current := testRemoteRepo("current")
 			provider := useWorkspaceProvider(t, current)
 			team := filepath.Join(w, "git.example.org/team")
 			writeFile(t, filepath.Join(team, "a-loose-file"), "keep")
@@ -736,7 +736,7 @@ func TestTidySkipsTrashOnFailure(t *testing.T) {
 			case "update":
 				writeFile(t, filepath.Join(team, "current/.git/index.lock"), "busy")
 			}
-			err := doSync(context.Background(), "git.example.org/team", true, true, true, true, NewProgressLogger("quiet"))
+			err := doSync(context.Background(), "git.example.org/team", true, true, true, true, newProgressLogger("quiet"))
 			if err == nil {
 				t.Fatal("expected sync error")
 			}
@@ -757,7 +757,7 @@ func TestTidyRejectsSymlinkedPaths(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := gitWorkspace(t)
 			outside := t.TempDir()
-			useWorkspaceProvider(t, remoteRepo("new/current"))
+			useWorkspaceProvider(t, testRemoteRepo("new/current"))
 			link := filepath.Join(w, name)
 			if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
 				t.Fatal(err)
@@ -767,7 +767,7 @@ func TestTidyRejectsSymlinkedPaths(t *testing.T) {
 			}
 			notes := filepath.Join(w, "git.example.org/team/notes")
 			writeFile(t, notes, "keep")
-			err := doSync(context.Background(), "git.example.org/team", false, false, true, true, NewProgressLogger("quiet"))
+			err := doSync(context.Background(), "git.example.org/team", false, false, true, true, newProgressLogger("quiet"))
 			if err == nil || !strings.Contains(err.Error(), "symlink") {
 				t.Fatalf("expected symlink error, got %v", err)
 			}
@@ -789,32 +789,32 @@ func TestTidyRejectsRenameIntoCheckout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := t.TempDir()
 			t.Setenv("ORGIT_WORKSPACE", w)
-			source, parent := remoteRepo(tc.source), remoteRepo(tc.parent)
-			current := remoteRepo("new")
+			source, parent := testRemoteRepo(tc.source), testRemoteRepo(tc.parent)
+			current := testRemoteRepo("new")
 			// --no-archive excludes this destination from discovery. Only
 			// the lookup of the old name reveals the nested destination.
-			target := remoteRepo(tc.parent + "/subgroup/project")
-			target.IsArchived = true
+			target := testRemoteRepo(tc.parent + "/subgroup/project")
+			target.isArchived = true
 			provider := useWorkspaceProvider(t, current, target)
-			provider.renamed = map[string]RemoteRepo{
-				source.RepoName.Path: target,
-				parent.RepoName.Path: current,
+			provider.renamed = map[string]remoteRepo{
+				source.name.path: target,
+				parent.name.path: current,
 			}
-			src, dst := source.RepoName.LocalPathAbsolute(), parent.RepoName.LocalPathAbsolute()
+			src, dst := source.name.localPathAbsolute(), parent.name.localPathAbsolute()
 			writeFile(t, filepath.Join(src, ".git", "HEAD"), "source")
 			marker := filepath.Join(dst, ".git", "HEAD")
 			if tc.worktree {
 				marker = filepath.Join(dst, ".git")
 			}
 			writeFile(t, marker, "parent")
-			err := doSync(context.Background(), "git.example.org/team", false, false, false, true, NewProgressLogger("quiet"))
+			err := doSync(context.Background(), "git.example.org/team", false, false, false, true, newProgressLogger("quiet"))
 			if err == nil || !strings.Contains(err.Error(), "existing repository") {
 				t.Fatalf("expected a checkout conflict, got %v", err)
 			}
 			checkFile(t, filepath.Join(src, ".git", "HEAD"), "source")
 			checkFile(t, marker, "parent")
 			checkAbsent(t, filepath.Join(dst, "subgroup"))
-			checkAbsent(t, current.RepoName.LocalPathAbsolute())
+			checkAbsent(t, current.name.localPathAbsolute())
 			checkAbsent(t, filepath.Join(w, trashDir))
 		})
 	}
@@ -840,7 +840,7 @@ func TestTidyChecksDestinationAncestorsBeforeMoving(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(w, parent.to, ".git", "HEAD"), "parent")
-	if err := applyMoves(ctx, plan.renames, NewProgressLogger("quiet")); err == nil {
+	if err := applyMoves(ctx, plan.renames, newProgressLogger("quiet")); err == nil {
 		t.Fatal("accepted a checkout created after validation")
 	}
 	checkFile(t, src, "source")
@@ -849,13 +849,13 @@ func TestTidyChecksDestinationAncestorsBeforeMoving(t *testing.T) {
 
 func TestTidyRejectsAmbiguousRename(t *testing.T) {
 	w := gitWorkspace(t)
-	current := remoteRepo("new")
+	current := testRemoteRepo("new")
 	provider := useWorkspaceProvider(t, current)
-	provider.renamed = map[string]RemoteRepo{"team/first": current, "team/second": current}
+	provider.renamed = map[string]remoteRepo{"team/first": current, "team/second": current}
 	for old := range provider.renamed {
 		git(t, w, "init", filepath.Join(w, "git.example.org", old))
 	}
-	err := doSync(context.Background(), "git.example.org/team", true, true, true, true, NewProgressLogger("quiet"))
+	err := doSync(context.Background(), "git.example.org/team", true, true, true, true, newProgressLogger("quiet"))
 	if err == nil || !strings.Contains(err.Error(), "cannot move both") {
 		t.Fatalf("expected a rename conflict, got %v", err)
 	}
@@ -864,7 +864,7 @@ func TestTidyRejectsAmbiguousRename(t *testing.T) {
 			t.Errorf("original checkout %s moved", old)
 		}
 	}
-	checkAbsent(t, current.RepoName.LocalPathAbsolute())
+	checkAbsent(t, current.name.localPathAbsolute())
 }
 
 func TestTidyRechecksPlannedMoves(t *testing.T) {
@@ -878,7 +878,7 @@ func TestTidyRechecksPlannedMoves(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	logger := NewProgressLogger("quiet")
+	logger := newProgressLogger("quiet")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := applyMoves(ctx, plan.trash, logger); !errors.Is(err, context.Canceled) {

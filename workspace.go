@@ -5,12 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	ignore "github.com/sabhiram/go-gitignore"
 )
-
-var osUserHomeDirFunc = os.UserHomeDir
 
 func fileExists(path string) bool {
 	info, err := os.Stat(path)
@@ -41,18 +38,14 @@ func getIgnorePatterns() ignorePatterns {
 }
 
 func getWorkspaceDir() string {
-	return sync.OnceValue(func() string {
-		baseDirFromEnv := os.Getenv("ORGIT_WORKSPACE")
-		if baseDirFromEnv != "" {
-			return baseDirFromEnv
-		}
-
-		homedir, err := osUserHomeDirFunc()
-		if err != nil {
-			panic(err)
-		}
-		return filepath.Join(homedir, "orgit")
-	})()
+	if dir := os.Getenv("ORGIT_WORKSPACE"); dir != "" {
+		return dir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		panic(err)
+	}
+	return filepath.Join(home, "orgit")
 }
 
 func getLocalDir(gitUrl *url.URL) string {

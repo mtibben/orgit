@@ -18,7 +18,7 @@ type stalledProvider struct {
 	*workspaceProvider
 }
 
-func (stalledProvider) ListRepos(ctx context.Context, _ string, _ bool, _ chan RemoteRepo) error {
+func (stalledProvider) listRepos(ctx context.Context, _ string, _ bool, _ chan remoteRepo) error {
 	// The signal handler is installed and sync is waiting for the first page.
 	fmt.Println("ready")
 	<-ctx.Done()
@@ -29,7 +29,7 @@ func TestSyncInterruptDuringDiscovery(t *testing.T) {
 	// Run the CLI in a child because it handles process signals and calls os.Exit.
 	if os.Getenv("ORGIT_TEST_INTERRUPT") == "1" {
 		provider := useWorkspaceProvider(t)
-		KnownGitProviders = []RepoProvider{stalledProvider{provider}}
+		knownGitProviders = []repoProvider{stalledProvider{provider}}
 		rootCmd.SetArgs([]string{"sync", "git.example.org/team"})
 		main()
 		t.Fatal("interrupted sync returned success")

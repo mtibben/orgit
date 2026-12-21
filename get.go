@@ -29,9 +29,9 @@ func getGitUrl(origGitUrlStr string) (*url.URL, error) {
 	gitUrlStr := origGitUrlStr
 
 	// normalise git URL for known git providers
-	for _, provider := range KnownGitProviders {
-		if provider.IsMatch(origGitUrlStr) {
-			gitUrlStr = provider.NormaliseGitUrl(origGitUrlStr)
+	for _, provider := range knownGitProviders {
+		if provider.isMatch(origGitUrlStr) {
+			gitUrlStr = provider.normaliseGitURL(origGitUrlStr)
 			break
 		}
 	}
@@ -71,10 +71,10 @@ func newShellCmd(shCmd string) *exec.Cmd {
 
 func (c *getCmdContext) doExec(shCmd string) (string, error) {
 	cmd := c.shellCommand(shCmd)
-	cmd.Dir = c.WorkingDir
+	cmd.Dir = c.workingDir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		err = fmt.Errorf("error executing '%s' in directory '%s': %w", shCmd, c.WorkingDir, err)
+		err = fmt.Errorf("error executing '%s' in directory '%s': %w", shCmd, c.workingDir, err)
 	}
 	return strings.TrimSpace(string(out)), err
 }
@@ -100,13 +100,13 @@ func (out *gitErrorOutput) Write(data []byte) (int, error) {
 }
 
 func (c *getCmdContext) echoEval(shCmd string) error {
-	c.CmdEchoFunc(shCmd, c.WorkingDir)
+	c.cmdEchoFunc(shCmd, c.workingDir)
 	cmd := c.shellCommand(shCmd)
-	cmd.Dir = c.WorkingDir
-	cmd.Stdout = c.Stdout
-	cmd.Stderr = c.Stderr
+	cmd.Dir = c.workingDir
+	cmd.Stdout = c.stdout
+	cmd.Stderr = c.stderr
 	var diagnostics gitErrorOutput
-	if c.Stderr == io.Discard {
+	if c.stderr == io.Discard {
 		cmd.Stderr = &diagnostics
 	}
 	err := cmd.Run()
@@ -114,7 +114,7 @@ func (c *getCmdContext) echoEval(shCmd string) error {
 		if message := strings.TrimSpace(string(diagnostics)); message != "" {
 			err = fmt.Errorf("%w: %s", err, message)
 		}
-		return fmt.Errorf("error executing '%s' in directory '%s': %w", shCmd, c.WorkingDir, err)
+		return fmt.Errorf("error executing '%s' in directory '%s': %w", shCmd, c.workingDir, err)
 	}
 	return nil
 }
@@ -147,10 +147,10 @@ Arguments:
 
 				getCmdContext := &getCmdContext{
 					shellCommand: newShellCmd,
-					Stdout:       os.Stdout,
-					Stderr:       os.Stderr,
-					CmdEchoFunc:  func(cmd, dir string) { color.Cyan(" + %s", cmd) },
-					WorkingDir:   dir,
+					stdout:       os.Stdout,
+					stderr:       os.Stderr,
+					cmdEchoFunc:  func(cmd, dir string) { color.Cyan(" + %s", cmd) },
+					workingDir:   dir,
 				}
 				err = getCmdContext.doGet(gitUrl, branchOrCommit, update)
 				if err != nil {
@@ -168,22 +168,22 @@ Arguments:
 
 type getCmdContext struct {
 	shellCommand func(string) *exec.Cmd
-	WorkingDir   string
-	Stdout       io.Writer
-	Stderr       io.Writer
-	CmdEchoFunc  func(cmd, dir string)
+	workingDir   string
+	stdout       io.Writer
+	stderr       io.Writer
+	cmdEchoFunc  func(cmd, dir string)
 }
 
 func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update bool) error {
-	existing := dirExists(c.WorkingDir)
+	existing := dirExists(c.workingDir)
 	if existing {
-		if !isGitRepo(c.WorkingDir) {
-			return fmt.Errorf("'%s' already exists but is not a git repository", c.WorkingDir)
+		if !isGitRepo(c.workingDir) {
+			return fmt.Errorf("'%s' already exists but is not a git repository", c.workingDir)
 		}
 		if !update {
 			return nil
 		}
-		fmt.Fprintf(os.Stderr, "In '%s'\n", c.WorkingDir)
+		fmt.Fprintf(os.Stderr, "In '%s'\n", c.workingDir)
 	}
 
 	// Only get treats @latest specially. Sync can have a default branch
@@ -304,8 +304,8 @@ func (c *getCmdContext) checkout(ref string) error {
 }
 
 func (c *getCmdContext) checkUpdateLock() error {
-	if fileExists(filepath.Join(c.WorkingDir, ".git", "index.lock")) {
-		return fmt.Errorf("can't update '%s', another git process seems to be running in this repository: .git/index.lock exists", c.WorkingDir)
+	if fileExists(filepath.Join(c.workingDir, ".git", "index.lock")) {
+		return fmt.Errorf("can't update '%s', another git process seems to be running in this repository: .git/index.lock exists", c.workingDir)
 	}
 
 	return nil
@@ -342,7 +342,7 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 		return fmt.Errorf("error checking if HEAD is detached: %w", err)
 	}
 	if isDetachedHead {
-		return fmt.Errorf("can't update '%s', HEAD is detached", c.WorkingDir)
+		return fmt.Errorf("can't update '%s', HEAD is detached", c.workingDir)
 	}
 
 	// optimistically stash any uncommitted changes
@@ -372,9 +372,9 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 
 func (c *getCmdContext) cloneRepo(gitUrl, options string) error {
 	clone := *c
-	clone.WorkingDir = ""
-	if err := clone.echoEvalf("git clone %s -- %s %s", options, shellArg(gitUrl), shellArg(c.WorkingDir)); err != nil {
-		return fmt.Errorf("error cloning '%s' into '%s': %w", gitUrl, c.WorkingDir, err)
+	clone.workingDir = ""
+	if err := clone.echoEvalf("git clone %s -- %s %s", options, shellArg(gitUrl), shellArg(c.workingDir)); err != nil {
+		return fmt.Errorf("error cloning '%s' into '%s': %w", gitUrl, c.workingDir, err)
 	}
 	return nil
 }

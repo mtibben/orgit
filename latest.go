@@ -58,8 +58,8 @@ func latestRelease(refs string, detachedTags map[string]bool) (releaseTag, error
 // Keep Git and SSH diagnostics out of the machine-readable ref records.
 func (c *getCmdContext) refOutput(command string) (string, error) {
 	cmd := c.shellCommand(command)
-	cmd.Dir = c.WorkingDir
-	cmd.Stderr = c.Stderr
+	cmd.Dir = c.workingDir
+	cmd.Stderr = c.stderr
 	out, err := cmd.Output()
 	return strings.TrimSpace(string(out)), err
 }
@@ -94,7 +94,7 @@ func (c *getCmdContext) getLatest(repo *url.URL, existing bool) error {
 			return err
 		}
 	} else {
-		lookup.WorkingDir = "" // the clone does not exist yet
+		lookup.workingDir = "" // the clone does not exist yet
 	}
 	refs, err := lookup.refOutput("git ls-remote --tags --refs -- " + shellArg(repo.String()))
 	if err != nil {
@@ -102,10 +102,10 @@ func (c *getCmdContext) getLatest(repo *url.URL, existing bool) error {
 	}
 	tag, err := latestRelease(refs, atHead)
 	if err != nil {
-		return fmt.Errorf("resolving @latest for %s: %w", c.WorkingDir, err)
+		return fmt.Errorf("resolving @latest for %s: %w", c.workingDir, err)
 	}
-	if c.Stdout != nil {
-		fmt.Fprintf(c.Stdout, "Resolved @latest to %s\n", tag.name)
+	if c.stdout != nil {
+		fmt.Fprintf(c.stdout, "Resolved @latest to %s\n", tag.name)
 	}
 	if !existing {
 		return c.cloneRelease(repo, tag)
@@ -130,7 +130,7 @@ func (c *getCmdContext) getLatest(repo *url.URL, existing bool) error {
 // A plain get skips existing clones. Publish the checkout only once the
 // advertised release and all its submodules are ready.
 func (c *getCmdContext) cloneRelease(repo *url.URL, tag releaseTag) error {
-	parent := filepath.Dir(c.WorkingDir)
+	parent := filepath.Dir(c.workingDir)
 	if err := os.MkdirAll(parent, 0755); err != nil {
 		return err
 	}
@@ -141,7 +141,7 @@ func (c *getCmdContext) cloneRelease(repo *url.URL, tag releaseTag) error {
 	defer os.RemoveAll(tmp)
 
 	clone := *c
-	clone.WorkingDir = filepath.Join(tmp, filepath.Base(c.WorkingDir))
+	clone.workingDir = filepath.Join(tmp, filepath.Base(c.workingDir))
 	if err := clone.cloneRepo(repo.String(), "--no-checkout --no-recurse-submodules"); err != nil {
 		return err
 	}
@@ -152,7 +152,7 @@ func (c *getCmdContext) cloneRelease(repo *url.URL, tag releaseTag) error {
 	if err := clone.echoEval("git submodule update --init --recursive"); err != nil {
 		return err
 	}
-	return os.Rename(clone.WorkingDir, c.WorkingDir)
+	return os.Rename(clone.workingDir, c.workingDir)
 }
 
 func (c *getCmdContext) checkoutRelease(tag releaseTag, stashChanges bool) error {
@@ -176,7 +176,7 @@ func (c *getCmdContext) checkoutRelease(tag releaseTag, stashChanges bool) error
 }
 
 func (c *getCmdContext) updateReleaseSubmodules() error {
-	if !fileExists(filepath.Join(c.WorkingDir, ".gitmodules")) {
+	if !fileExists(filepath.Join(c.workingDir, ".gitmodules")) {
 		return nil
 	}
 	// Recursive sync alone reads stale .gitmodules in nested checkouts.

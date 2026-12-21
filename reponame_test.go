@@ -8,43 +8,43 @@ func TestParseRepoName(t *testing.T) {
 	tests := []struct {
 		name        string
 		input       string
-		expected    RepoName
+		expected    repoName
 		expectError bool
 	}{
 		{
 			name:        "Valid URL with https and .git",
 			input:       "https://example.com/path/to/repo.git",
-			expected:    RepoName{Host: "example.com", Path: "path/to/repo"},
+			expected:    repoName{host: "example.com", path: "path/to/repo"},
 			expectError: false,
 		},
 		{
 			name:        "Valid URL with https without .git",
 			input:       "https://example.com/path/to/repo",
-			expected:    RepoName{Host: "example.com", Path: "path/to/repo"},
+			expected:    repoName{host: "example.com", path: "path/to/repo"},
 			expectError: false,
 		},
 		{
 			name:        "Valid URL without https and .git",
 			input:       "example.com/path/to/repo",
-			expected:    RepoName{Host: "example.com", Path: "path/to/repo"},
+			expected:    repoName{host: "example.com", path: "path/to/repo"},
 			expectError: false,
 		},
 		{
 			name:        "Valid URL with trailing slash",
 			input:       "example.com/path/to/repo/",
-			expected:    RepoName{Host: "example.com", Path: "path/to/repo"},
+			expected:    repoName{host: "example.com", path: "path/to/repo"},
 			expectError: false,
 		},
 		{
 			name:        "Valid URL without https and with .git",
 			input:       "example.com/path/to/repo.git",
-			expected:    RepoName{Host: "example.com", Path: "path/to/repo.git"},
+			expected:    repoName{host: "example.com", path: "path/to/repo.git"},
 			expectError: false,
 		},
 		{
 			name:        "Valid URL with extra slashes",
 			input:       "example.com//path//to///repo",
-			expected:    RepoName{Host: "example.com", Path: "path/to/repo"},
+			expected:    repoName{host: "example.com", path: "path/to/repo"},
 			expectError: false,
 		},
 		{
@@ -56,7 +56,7 @@ func TestParseRepoName(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := ParseRepoName(tt.input)
+			result, err := parseRepoName(tt.input)
 			if tt.expectError {
 				if err == nil {
 					t.Errorf("Expected an error but got none")
@@ -65,8 +65,8 @@ func TestParseRepoName(t *testing.T) {
 				if err != nil {
 					t.Errorf("Did not expect an error but got one: %v", err)
 				}
-				if result.Host != tt.expected.Host || result.Path != tt.expected.Path {
-					t.Errorf("Expected %v, got host %v path %v", tt.expected, result.Host, result.Path)
+				if result.host != tt.expected.host || result.path != tt.expected.path {
+					t.Errorf("Expected %v, got host %v path %v", tt.expected, result.host, result.path)
 				}
 			}
 		})
@@ -84,7 +84,7 @@ func TestDottedGitlabPaths(t *testing.T) {
 	}
 	for _, suffix := range []string{"", ".git", ".git/"} {
 		const project = "gitlab.com/acme/gitops.gitlab/team/repo"
-		name, err := ParseRepoName("https://" + project + suffix)
+		name, err := parseRepoName("https://" + project + suffix)
 		if err != nil || name.String() != project {
 			t.Errorf("repository with suffix %q: got %q, %v", suffix, name, err)
 		}

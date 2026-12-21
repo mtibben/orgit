@@ -79,11 +79,11 @@ func TestSyncReportsGitCredentialError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	c := getCmdContext{
-		WorkingDir:   t.TempDir(),
+		workingDir:   t.TempDir(),
 		shellCommand: func(command string) *exec.Cmd { return syncShellCommand(ctx, command) },
-		CmdEchoFunc:  func(string, string) {},
-		Stdout:       io.Discard,
-		Stderr:       io.Discard,
+		cmdEchoFunc:  func(string, string) {},
+		stdout:       io.Discard,
+		stderr:       io.Discard,
 	}
 	err := c.echoEval(`sh -c 'printf "protocol=https\nhost=example.invalid\n\n" | git -c credential.helper= credential fill'`)
 	if err == nil || !strings.Contains(err.Error(), "terminal prompts disabled") {

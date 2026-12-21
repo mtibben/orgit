@@ -45,7 +45,7 @@ func TestLatestRelease(t *testing.T) {
 }
 
 func latestContext(dir string) getCmdContext {
-	return getCmdContext{WorkingDir: dir, shellCommand: newShellCmd, CmdEchoFunc: func(string, string) {}, Stdout: io.Discard, Stderr: io.Discard}
+	return getCmdContext{workingDir: dir, shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stdout: io.Discard, stderr: io.Discard}
 }
 
 func TestGetLatestCloneAndUpdate(t *testing.T) {
@@ -64,7 +64,7 @@ func TestGetLatestCloneAndUpdate(t *testing.T) {
 	dir := getLocalDir(repo)
 	c := latestContext(dir)
 	var output bytes.Buffer
-	c.Stdout = &output
+	c.stdout = &output
 	if err := c.doGet(repo, "latest", false); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestGetLatestFailedCloneCanRetry(t *testing.T) {
 				git(t, remote, "tag", "-f", "v1.0.0", "HEAD:tracked")
 			case "retagged during clone":
 				git(t, remote, "commit", "--allow-empty", "-m", "advance")
-				c.CmdEchoFunc = func(cmd, dir string) {
+				c.cmdEchoFunc = func(cmd, dir string) {
 					if strings.HasPrefix(cmd, "git clone ") {
 						git(t, remote, "tag", "-f", "v1.0.0")
 					}
@@ -144,19 +144,19 @@ func TestGetLatestFailedCloneCanRetry(t *testing.T) {
 			if err := c.doGet(repo, "latest", false); err == nil {
 				t.Fatal("expected clone to fail")
 			}
-			checkAbsent(t, c.WorkingDir)
-			if entries, err := os.ReadDir(filepath.Dir(c.WorkingDir)); err != nil || len(entries) != 0 {
+			checkAbsent(t, c.workingDir)
+			if entries, err := os.ReadDir(filepath.Dir(c.workingDir)); err != nil || len(entries) != 0 {
 				t.Fatalf("expected no leftover clone, got %v, %v", entries, err)
 			}
 
 			// A normal get without --update should now succeed.
-			c.CmdEchoFunc = func(string, string) {}
+			c.cmdEchoFunc = func(string, string) {}
 			git(t, remote, "tag", "-f", "v1.0.0", valid)
 			if err := c.doGet(repo, "latest", false); err != nil {
 				t.Fatal(err)
 			}
-			checkFile(t, filepath.Join(c.WorkingDir, "tracked"), "original")
-			if got := git(t, c.WorkingDir, "branch", "--show-current"); got != "" {
+			checkFile(t, filepath.Join(c.workingDir, "tracked"), "original")
+			if got := git(t, c.workingDir, "branch", "--show-current"); got != "" {
 				t.Fatalf("expected detached release, got branch %q", got)
 			}
 		})
@@ -169,8 +169,8 @@ func TestGetLatestPreservesConcurrentDestination(t *testing.T) {
 	remote := localRemote(t, repo.String())
 	git(t, remote, "tag", "v1.0.0")
 	c := latestContext(getLocalDir(repo))
-	notes := filepath.Join(c.WorkingDir, "notes")
-	c.CmdEchoFunc = func(cmd, dir string) {
+	notes := filepath.Join(c.workingDir, "notes")
+	c.cmdEchoFunc = func(cmd, dir string) {
 		if strings.HasPrefix(cmd, "git checkout ") {
 			writeFile(t, notes, "keep")
 		}
@@ -179,7 +179,7 @@ func TestGetLatestPreservesConcurrentDestination(t *testing.T) {
 		t.Fatal("expected a conflict with the new destination")
 	}
 	checkFile(t, notes, "keep")
-	checkAbsent(t, filepath.Join(c.WorkingDir, ".git"))
+	checkAbsent(t, filepath.Join(c.workingDir, ".git"))
 }
 
 func TestGetLatestNoRelease(t *testing.T) {
@@ -192,16 +192,16 @@ func TestGetLatestNoRelease(t *testing.T) {
 	if err := c.doGet(repo, "latest", false); err == nil || !strings.Contains(err.Error(), "no stable") {
 		t.Fatalf("expected no release, got %v", err)
 	}
-	checkAbsent(t, c.WorkingDir)
+	checkAbsent(t, c.workingDir)
 	if err := c.doGet(repo, "", false); err != nil {
 		t.Fatal(err)
 	}
-	git(t, c.WorkingDir, "tag", "v9.0.0")
-	writeFile(t, filepath.Join(c.WorkingDir, "notes"), "local")
+	git(t, c.workingDir, "tag", "v9.0.0")
+	writeFile(t, filepath.Join(c.workingDir, "notes"), "local")
 	if err := c.doGet(repo, "latest", true); err == nil || !strings.Contains(err.Error(), "no stable") {
 		t.Fatalf("expected no remote release, got %v", err)
 	}
-	checkFile(t, filepath.Join(c.WorkingDir, "notes"), "local")
+	checkFile(t, filepath.Join(c.workingDir, "notes"), "local")
 }
 
 func TestGetLatestProtectsDetachedCommits(t *testing.T) {
@@ -213,20 +213,20 @@ func TestGetLatestProtectsDetachedCommits(t *testing.T) {
 	if err := c.doGet(repo, "latest", false); err != nil {
 		t.Fatal(err)
 	}
-	git(t, c.WorkingDir, "commit", "--allow-empty", "-m", "detached work")
-	local := git(t, c.WorkingDir, "rev-parse", "HEAD")
-	writeFile(t, filepath.Join(c.WorkingDir, "tracked"), "keep")
+	git(t, c.workingDir, "commit", "--allow-empty", "-m", "detached work")
+	local := git(t, c.workingDir, "rev-parse", "HEAD")
+	writeFile(t, filepath.Join(c.workingDir, "tracked"), "keep")
 	for _, tag := range []string{"", "v2.0.0", "v1.0.0"} {
 		if tag != "" {
-			git(t, c.WorkingDir, "tag", "-f", tag)
+			git(t, c.workingDir, "tag", "-f", tag)
 		}
 		if err := c.doGet(repo, "latest", true); err == nil || !strings.Contains(err.Error(), "HEAD is detached") {
 			t.Fatalf("local tag %q: expected detached HEAD error, got %v", tag, err)
 		}
-		if got := git(t, c.WorkingDir, "rev-parse", "HEAD"); got != local {
+		if got := git(t, c.workingDir, "rev-parse", "HEAD"); got != local {
 			t.Fatalf("lost detached commit %s", local)
 		}
-		checkFile(t, filepath.Join(c.WorkingDir, "tracked"), "keep")
+		checkFile(t, filepath.Join(c.workingDir, "tracked"), "keep")
 	}
 }
 
@@ -252,7 +252,7 @@ func TestLatestOnlyResolvesExplicitGetRequests(t *testing.T) {
 	if err := c.doUpdate(repo, "latest"); err != nil {
 		t.Fatal(err)
 	}
-	if got := git(t, c.WorkingDir, "branch", "--show-current"); got != "latest" {
+	if got := git(t, c.workingDir, "branch", "--show-current"); got != "latest" {
 		t.Fatalf("expected the literal latest branch, got %q", got)
 	}
 }
@@ -270,17 +270,17 @@ func TestGetLatestUpdateFromBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	git(t, remote, "tag", "-d", "v10.0.0")
-	git(t, c.WorkingDir, "commit", "--allow-empty", "-m", "local commit")
-	local := git(t, c.WorkingDir, "rev-parse", "HEAD")
-	writeFile(t, filepath.Join(c.WorkingDir, "tracked"), "local edit")
+	git(t, c.workingDir, "commit", "--allow-empty", "-m", "local commit")
+	local := git(t, c.workingDir, "rev-parse", "HEAD")
+	writeFile(t, filepath.Join(c.workingDir, "tracked"), "local edit")
 
 	if err := c.doGet(repo, "latest", true); err != nil {
 		t.Fatal(err)
 	}
-	if got := git(t, c.WorkingDir, "rev-parse", "HEAD"); got != release {
+	if got := git(t, c.workingDir, "rev-parse", "HEAD"); got != release {
 		t.Fatalf("expected %s after deleting a remote tag, got %s", release, got)
 	}
-	if git(t, c.WorkingDir, "rev-parse", "trunk") != local || git(t, c.WorkingDir, "show", "stash:tracked") != "local edit" {
+	if git(t, c.workingDir, "rev-parse", "trunk") != local || git(t, c.workingDir, "show", "stash:tracked") != "local edit" {
 		t.Fatal("branch commit or working tree edits were lost")
 	}
 }
@@ -295,19 +295,19 @@ func TestGetLatestRejectsUnsafeUpdate(t *testing.T) {
 			if err := c.doGet(repo, "", false); err != nil {
 				t.Fatal(err)
 			}
-			before := git(t, c.WorkingDir, "rev-parse", "HEAD")
+			before := git(t, c.workingDir, "rev-parse", "HEAD")
 			git(t, remote, "commit", "--allow-empty", "-m", "next")
 			git(t, remote, "tag", "v1.0.0")
-			writeFile(t, filepath.Join(c.WorkingDir, "notes"), "keep")
+			writeFile(t, filepath.Join(c.workingDir, "notes"), "keep")
 			switch tc {
 			case "locked":
-				writeFile(t, filepath.Join(c.WorkingDir, ".git/index.lock"), "locked")
+				writeFile(t, filepath.Join(c.workingDir, ".git/index.lock"), "locked")
 			case "conflicting tag":
-				git(t, c.WorkingDir, "tag", "v1.0.0")
+				git(t, c.workingDir, "tag", "v1.0.0")
 			case "not a commit":
 				git(t, remote, "tag", "-f", "v1.0.0", "HEAD:tracked")
 			case "retagged during fetch":
-				c.CmdEchoFunc = func(cmd, dir string) {
+				c.cmdEchoFunc = func(cmd, dir string) {
 					if strings.HasPrefix(cmd, "git fetch ") {
 						git(t, remote, "tag", "-f", "v1.0.0", before)
 					}
@@ -316,13 +316,13 @@ func TestGetLatestRejectsUnsafeUpdate(t *testing.T) {
 			if err := c.doGet(repo, "latest", true); err == nil {
 				t.Fatal("unsafe update succeeded")
 			}
-			if tc == "conflicting tag" && git(t, c.WorkingDir, "rev-parse", "v1.0.0") != before {
+			if tc == "conflicting tag" && git(t, c.workingDir, "rev-parse", "v1.0.0") != before {
 				t.Fatal("overwrote a conflicting local tag")
 			}
-			if git(t, c.WorkingDir, "rev-parse", "HEAD") != before || git(t, c.WorkingDir, "stash", "list") != "" {
+			if git(t, c.workingDir, "rev-parse", "HEAD") != before || git(t, c.workingDir, "stash", "list") != "" {
 				t.Fatal("altered checkout or stash on failure")
 			}
-			checkFile(t, filepath.Join(c.WorkingDir, "notes"), "keep")
+			checkFile(t, filepath.Join(c.workingDir, "notes"), "keep")
 		})
 	}
 }
@@ -342,7 +342,7 @@ func TestGetLatestSubmoduleURLChange(t *testing.T) {
 	if err := c.doGet(repo, "latest", false); err != nil {
 		t.Fatal(err)
 	}
-	checkFile(t, filepath.Join(c.WorkingDir, "lib/tracked"), "original")
+	checkFile(t, filepath.Join(c.workingDir, "lib/tracked"), "original")
 	git(t, remote, "submodule", "set-url", "lib", newLib)
 	git(t, remote, "submodule", "update", "--remote", "lib")
 	git(t, remote, "commit", "-am", "change library")
@@ -350,7 +350,7 @@ func TestGetLatestSubmoduleURLChange(t *testing.T) {
 	if err := c.doGet(repo, "latest", true); err != nil {
 		t.Fatal(err)
 	}
-	checkFile(t, filepath.Join(c.WorkingDir, "lib/tracked"), "new library")
+	checkFile(t, filepath.Join(c.workingDir, "lib/tracked"), "new library")
 }
 
 func TestGetLatestNestedSubmoduleURLChange(t *testing.T) {
@@ -373,7 +373,7 @@ func TestGetLatestNestedSubmoduleURLChange(t *testing.T) {
 			if err := c.doGet(repo, "latest", false); err != nil {
 				t.Fatal(err)
 			}
-			nested := filepath.Join(c.WorkingDir, "parent lib", "nested lib")
+			nested := filepath.Join(c.workingDir, "parent lib", "nested lib")
 			checkFile(t, filepath.Join(nested, "tracked"), "original")
 
 			git(t, parent, "submodule", "set-url", "nested lib", newLib)
@@ -383,8 +383,8 @@ func TestGetLatestNestedSubmoduleURLChange(t *testing.T) {
 			git(t, remote, "commit", "-am", "change parent")
 			git(t, remote, "tag", "2.0.0")
 			if tc == "retry after top-level checkout" {
-				git(t, c.WorkingDir, "fetch", "--no-recurse-submodules", "origin", "tag", "2.0.0")
-				git(t, c.WorkingDir, "checkout", "--detach", "--no-recurse-submodules", "2.0.0")
+				git(t, c.workingDir, "fetch", "--no-recurse-submodules", "origin", "tag", "2.0.0")
+				git(t, c.workingDir, "checkout", "--detach", "--no-recurse-submodules", "2.0.0")
 			}
 			if err := c.doGet(repo, "latest", true); err != nil {
 				t.Fatal(err)
@@ -393,7 +393,7 @@ func TestGetLatestNestedSubmoduleURLChange(t *testing.T) {
 			if got := git(t, nested, "remote", "get-url", "origin"); got != newLib {
 				t.Fatalf("nested origin = %q, want %q", got, newLib)
 			}
-			if got := git(t, c.WorkingDir, "status", "--porcelain"); got != "" {
+			if got := git(t, c.workingDir, "status", "--porcelain"); got != "" {
 				t.Fatalf("dirty checkout after update: %s", got)
 			}
 		})

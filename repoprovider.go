@@ -17,11 +17,11 @@ import (
 
 const apiPageSize = 100
 
-var KnownGitProviders = []RepoProvider{
-	NewGithubRepoProvider(),
+var knownGitProviders = []repoProvider{
+	newGithubRepoProvider(),
 }
 
-var ErrRepoNotFound = errors.New("repo not found")
+var errRepoNotFound = errors.New("repo not found")
 var errInvalidRepoPath = errors.New("invalid repository path")
 var errRepoVisibilityUnknown = errors.New("anonymous API lookup cannot distinguish missing and private repositories")
 
@@ -70,35 +70,31 @@ func init() {
 	glabHosts = slices.Compact(glabHosts)
 
 	for _, host := range glabHosts {
-		KnownGitProviders = append(KnownGitProviders, NewGitlabRepoProvider(host))
+		knownGitProviders = append(knownGitProviders, newGitlabRepoProvider(host))
 	}
 }
 
-type RepoProvider interface {
-	IsMatch(s string) bool
-	NormaliseGitUrl(s string) string
-	ListRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error
-	GetRepo(ctx context.Context, repoName string) (RemoteRepo, error)
+type repoProvider interface {
+	isMatch(s string) bool
+	normaliseGitURL(s string) string
+	listRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan remoteRepo) error
+	getRepo(ctx context.Context, repoPath string) (remoteRepo, error)
 }
 
-func RepoProviderFor(s string) (RepoProvider, error) {
-	return repoProviderFor(context.Background(), s)
-}
-
-func repoProviderFor(ctx context.Context, s string) (RepoProvider, error) {
-	for _, provider := range KnownGitProviders {
-		if !provider.IsMatch(s) {
+func repoProviderFor(ctx context.Context, s string) (repoProvider, error) {
+	for _, provider := range knownGitProviders {
+		if !provider.isMatch(s) {
 			continue
 		}
 		// Share connections and rate limits between discovery and tidy, but
 		// keep credentials local to this sync instead of caching them globally.
 		switch p := provider.(type) {
-		case GithubRepoProvider:
+		case githubRepoProvider:
 			if err := p.initClient(ctx); err != nil {
 				return nil, err
 			}
 			return p, nil
-		case GitlabRepoProvider:
+		case gitlabRepoProvider:
 			if err := p.initClient(ctx); err != nil {
 				return nil, err
 			}
@@ -116,21 +112,21 @@ type genericRepoProvider struct {
 	appendSuffix string
 }
 
-func (p genericRepoProvider) IsMatch(s string) bool {
+func (p genericRepoProvider) isMatch(s string) bool {
 	return strings.HasPrefix(s, p.prefix)
 }
 
-func (p genericRepoProvider) NormaliseGitUrl(s string) string {
+func (p genericRepoProvider) normaliseGitURL(s string) string {
 	return p.appendPrefix + strings.TrimRight(s, "/") + p.appendSuffix
 }
 
-type GithubRepoProvider struct {
+type githubRepoProvider struct {
 	genericRepoProvider
 	client *github.Client
 }
 
-func NewGithubRepoProvider() GithubRepoProvider {
-	return GithubRepoProvider{
+func newGithubRepoProvider() githubRepoProvider {
+	return githubRepoProvider{
 		genericRepoProvider: genericRepoProvider{
 			prefix:       "github.com/",
 			appendPrefix: "https://",
@@ -139,7 +135,7 @@ func NewGithubRepoProvider() GithubRepoProvider {
 	}
 }
 
-func (gh *GithubRepoProvider) initClient(ctx context.Context) error {
+func (gh *githubRepoProvider) initClient(ctx context.Context) error {
 	if gh.client != nil {
 		return nil
 	}
@@ -154,57 +150,57 @@ func (gh *GithubRepoProvider) initClient(ctx context.Context) error {
 	return nil
 }
 
-func (gh GithubRepoProvider) GetRepo(ctx context.Context, repoPath string) (RemoteRepo, error) {
+func (gh githubRepoProvider) getRepo(ctx context.Context, repoPath string) (remoteRepo, error) {
 	// GitHub has no subgroups. Taking the last two components of a nested
 	// checkout would query a different owner and could imply a false move.
 	owner, repo, ok := strings.Cut(repoPath, "/")
 	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
-		return RemoteRepo{}, fmt.Errorf("%w for GitHub: %q", errInvalidRepoPath, repoPath)
+		return remoteRepo{}, fmt.Errorf("%w for GitHub: %q", errInvalidRepoPath, repoPath)
 	}
 
 	if err := gh.initClient(ctx); err != nil {
-		return RemoteRepo{}, err
+		return remoteRepo{}, err
 	}
 	r, resp, err := gh.client.Repositories.Get(ctx, owner, repo)
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			// Git may have access over SSH even when the API request was anonymous.
 			if resp.Request == nil || resp.Request.Header.Get("Authorization") == "" {
-				return RemoteRepo{}, errRepoVisibilityUnknown
+				return remoteRepo{}, errRepoVisibilityUnknown
 			}
-			return RemoteRepo{}, ErrRepoNotFound
+			return remoteRepo{}, errRepoNotFound
 		}
-		return RemoteRepo{}, fmt.Errorf("error getting repo %s/%s: %w", owner, repo, githubAPIError(err, resp))
+		return remoteRepo{}, fmt.Errorf("error getting repo %s/%s: %w", owner, repo, githubAPIError(err, resp))
 	}
 
 	return githubRemoteRepo(r), nil
 }
 
-func githubRemoteRepo(repo *github.Repository) RemoteRepo {
-	return RemoteRepo{
-		RepoName:      MustParseRepoName(repo.GetCloneURL()),
-		CloneUrl:      repo.GetCloneURL(),
-		IsArchived:    repo.GetArchived(),
-		DefaultBranch: repo.GetDefaultBranch(),
+func githubRemoteRepo(repo *github.Repository) remoteRepo {
+	return remoteRepo{
+		name:          mustParseRepoName(repo.GetCloneURL()),
+		cloneURL:      repo.GetCloneURL(),
+		isArchived:    repo.GetArchived(),
+		defaultBranch: repo.GetDefaultBranch(),
 	}
 }
 
-func (gh GithubRepoProvider) ListRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
+func (gh githubRepoProvider) listRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan remoteRepo) error {
 	if err := gh.initClient(ctx); err != nil {
 		return err
 	}
 	_, resp, err := gh.client.Organizations.Get(ctx, org)
 	if err == nil {
-		return gh.ListReposByOrg(ctx, org, includeArchived, remoteRepoChan)
+		return gh.listReposByOrg(ctx, org, includeArchived, remoteRepoChan)
 	}
 	if resp == nil || resp.StatusCode != http.StatusNotFound {
 		return fmt.Errorf("couldn't look up GitHub organization %q: %w", org, githubAPIError(err, resp))
 	}
 
-	return gh.ListReposByUser(ctx, org, includeArchived, remoteRepoChan)
+	return gh.listReposByUser(ctx, org, includeArchived, remoteRepoChan)
 }
 
-func (gh GithubRepoProvider) ListReposByUser(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
+func (gh githubRepoProvider) listReposByUser(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan remoteRepo) error {
 	if err := gh.initClient(ctx); err != nil {
 		return err
 	}
@@ -242,7 +238,7 @@ func (gh GithubRepoProvider) ListReposByUser(ctx context.Context, org string, in
 	}
 }
 
-func (gh GithubRepoProvider) ListReposByOrg(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
+func (gh githubRepoProvider) listReposByOrg(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan remoteRepo) error {
 	if err := gh.initClient(ctx); err != nil {
 		return err
 	}
@@ -280,15 +276,15 @@ func (gh GithubRepoProvider) ListReposByOrg(ctx context.Context, org string, inc
 	}
 }
 
-type GitlabRepoProvider struct {
+type gitlabRepoProvider struct {
 	genericRepoProvider
 	host          string
 	client        *gitlab.Client
 	authenticated bool
 }
 
-func NewGitlabRepoProvider(host string) GitlabRepoProvider {
-	return GitlabRepoProvider{
+func newGitlabRepoProvider(host string) gitlabRepoProvider {
+	return gitlabRepoProvider{
 		genericRepoProvider: genericRepoProvider{
 			prefix:       fmt.Sprintf("%s/", host),
 			appendPrefix: "https://",
@@ -298,7 +294,7 @@ func NewGitlabRepoProvider(host string) GitlabRepoProvider {
 	}
 }
 
-func (gl *GitlabRepoProvider) initClient(ctx context.Context) error {
+func (gl *gitlabRepoProvider) initClient(ctx context.Context) error {
 	if gl.client != nil {
 		return nil
 	}
@@ -324,19 +320,19 @@ func (gl *GitlabRepoProvider) initClient(ctx context.Context) error {
 
 var errGitlabGroupNotFound = errors.New("GitLab group not found")
 
-func (gl GitlabRepoProvider) ListRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
+func (gl gitlabRepoProvider) listRepos(ctx context.Context, org string, includeArchived bool, remoteRepoChan chan remoteRepo) error {
 	if err := gl.initClient(ctx); err != nil {
 		return err
 	}
 
-	err := gl.ListReposByOrg(ctx, gl.client, org, includeArchived, remoteRepoChan)
+	err := gl.listReposByOrg(ctx, gl.client, org, includeArchived, remoteRepoChan)
 	if errors.Is(err, errGitlabGroupNotFound) {
-		err = gl.ListReposByUser(ctx, gl.client, org, includeArchived, remoteRepoChan)
+		err = gl.listReposByUser(ctx, gl.client, org, includeArchived, remoteRepoChan)
 	}
 	return gitlabAPIError(err)
 }
 
-func (gl GitlabRepoProvider) ListReposByOrg(ctx context.Context, client *gitlab.Client, org string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
+func (gl gitlabRepoProvider) listReposByOrg(ctx context.Context, client *gitlab.Client, org string, includeArchived bool, remoteRepoChan chan remoteRepo) error {
 	opt := gitlab.ListGroupProjectsOptions{
 		ListOptions:      defaultGitlabListOptions,
 		IncludeSubGroups: gitlab.Ptr(true),
@@ -366,7 +362,7 @@ var defaultGitlabListOptions = gitlab.ListOptions{
 	Sort:    "desc", // newest first, older repos have more chance of being archived
 }
 
-func (gl GitlabRepoProvider) ListReposByUser(ctx context.Context, client *gitlab.Client, user string, includeArchived bool, remoteRepoChan chan RemoteRepo) error {
+func (gl gitlabRepoProvider) listReposByUser(ctx context.Context, client *gitlab.Client, user string, includeArchived bool, remoteRepoChan chan remoteRepo) error {
 	opt := gitlab.ListProjectsOptions{
 		ListOptions: defaultGitlabListOptions,
 	}
@@ -384,26 +380,26 @@ func (gl GitlabRepoProvider) ListReposByUser(ctx context.Context, client *gitlab
 	})
 }
 
-func (gl GitlabRepoProvider) GetRepo(ctx context.Context, repoName string) (RemoteRepo, error) {
+func (gl gitlabRepoProvider) getRepo(ctx context.Context, repoPath string) (remoteRepo, error) {
 	if err := gl.initClient(ctx); err != nil {
-		return RemoteRepo{}, err
+		return remoteRepo{}, err
 	}
 
-	p, _, err := gl.client.Projects.GetProject(repoName, nil, gitlab.WithContext(ctx))
+	p, _, err := gl.client.Projects.GetProject(repoPath, nil, gitlab.WithContext(ctx))
 	if errors.Is(err, gitlab.ErrNotFound) {
 		if !gl.authenticated {
-			return RemoteRepo{}, errRepoVisibilityUnknown
+			return remoteRepo{}, errRepoVisibilityUnknown
 		}
-		return RemoteRepo{}, ErrRepoNotFound
+		return remoteRepo{}, errRepoNotFound
 	}
 	if err != nil {
-		return RemoteRepo{}, fmt.Errorf("error getting project %s: %w", repoName, gitlabAPIError(err))
+		return remoteRepo{}, fmt.Errorf("error getting project %s: %w", repoPath, gitlabAPIError(err))
 	}
 
-	return RemoteRepo{
-		RepoName:      MustParseRepoName(p.WebURL),
-		CloneUrl:      p.HTTPURLToRepo,
-		IsArchived:    p.Archived,
-		DefaultBranch: p.DefaultBranch,
+	return remoteRepo{
+		name:          mustParseRepoName(p.WebURL),
+		cloneURL:      p.HTTPURLToRepo,
+		isArchived:    p.Archived,
+		defaultBranch: p.DefaultBranch,
 	}, nil
 }

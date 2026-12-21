@@ -11,7 +11,7 @@ import (
 
 func TestConcurrentWritesStayIntact(t *testing.T) {
 	var output bytes.Buffer
-	printer := NewPrinter(&output)
+	printer := newSyncPrinter(&output)
 	var wg sync.WaitGroup
 	var want []string
 	for i := range 30 {
@@ -22,11 +22,11 @@ func TestConcurrentWritesStayIntact(t *testing.T) {
 			defer wg.Done()
 			switch i % 3 {
 			case 0:
-				printer.Println(line)
+				printer.println(line)
 			case 1:
-				printer.Print(line + "\n")
+				printer.print(line + "\n")
 			case 2:
-				printer.Printf("%s\n", line)
+				printer.printf("%s\n", line)
 			}
 		}()
 	}

@@ -52,15 +52,15 @@ func (p tidyPaths) contains(name string) bool {
 	return false
 }
 
-func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider RepoProvider, ignored ignorePatterns, logger *ProgressLogger) (tidyPlan, error) {
+func planTidy(ctx context.Context, group repoName, repos []remoteRepo, provider repoProvider, ignored ignorePatterns, logger *progressLogger) (tidyPlan, error) {
 	var plan tidyPlan
 	root := group.String()
 	keep := tidyPaths{roots: make(map[string]bool), parents: make(map[string]bool)}
 	for _, repo := range repos {
-		keep.protect(repo.RepoName.String())
+		keep.protect(repo.name.String())
 	}
 	if !keep.parents[root] {
-		logger.Info(fmt.Sprintf("Skipping tidy: no repositories listed under %s", root))
+		logger.info(fmt.Sprintf("Skipping tidy: no repositories listed under %s", root))
 		return plan, nil
 	}
 
@@ -138,7 +138,7 @@ func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider 
 				return
 			}
 			lookup.target, lookup.err = lookupMove(ctx, provider, name)
-			if err := lookup.err; err != nil && !errors.Is(err, ErrRepoNotFound) &&
+			if err := lookup.err; err != nil && !errors.Is(err, errRepoNotFound) &&
 				!errors.Is(err, errRepoVisibilityUnknown) && !errors.Is(err, errInvalidRepoPath) {
 				cancel(err)
 			}
@@ -156,9 +156,9 @@ func planTidy(ctx context.Context, group RepoName, repos []RemoteRepo, provider 
 	for _, lookup := range lookups {
 		name, target := lookup.name, lookup.target
 		if errors.Is(lookup.err, errRepoVisibilityUnknown) {
-			logger.Info(fmt.Sprintf("Keeping %q: %v", name, errRepoVisibilityUnknown))
+			logger.info(fmt.Sprintf("Keeping %q: %v", name, errRepoVisibilityUnknown))
 		}
-		if errors.Is(lookup.err, ErrRepoNotFound) {
+		if errors.Is(lookup.err, errRepoNotFound) {
 			// Check before collapsing a missing checkout into its parent.
 			if err := checkLinkedWorktrees(filepath.Join(getWorkspaceDir(), name)); err != nil {
 				return tidyPlan{}, err
@@ -203,17 +203,17 @@ func checkLinkedWorktrees(dir string) error {
 	return nil
 }
 
-func lookupMove(ctx context.Context, provider RepoProvider, name string) (string, error) {
-	local, err := ParseRepoName(name)
+func lookupMove(ctx context.Context, provider repoProvider, name string) (string, error) {
+	local, err := parseRepoName(name)
 	if err != nil {
 		return "", err
 	}
-	remote, err := provider.GetRepo(ctx, local.Path)
+	remote, err := provider.getRepo(ctx, local.path)
 	if err != nil {
 		return "", fmt.Errorf("couldn't look up %q: %w", name, err)
 	}
-	target := remote.RepoName
-	if target.Host != local.Host || !fs.ValidPath(target.Path) || target.Path == "." {
+	target := remote.name
+	if target.host != local.host || !fs.ValidPath(target.path) || target.path == "." {
 		return "", fmt.Errorf("invalid move destination for %q: %q", name, target)
 	}
 	return target.String(), nil
@@ -315,7 +315,7 @@ func checkWorkspacePath(name string) error {
 	return nil
 }
 
-func applyMoves(ctx context.Context, moves []workspaceMove, logger *ProgressLogger) error {
+func applyMoves(ctx context.Context, moves []workspaceMove, logger *progressLogger) error {
 	for _, move := range moves {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -335,7 +335,7 @@ func applyMoves(ctx context.Context, moves []workspaceMove, logger *ProgressLogg
 		if err := os.Rename(src, dst); err != nil {
 			return fmt.Errorf("couldn't move %q to %q: %w", src, dst, err)
 		}
-		logger.Info(fmt.Sprintf("Moved '%s' to '%s'", src, dst))
+		logger.info(fmt.Sprintf("Moved '%s' to '%s'", src, dst))
 	}
 	return nil
 }

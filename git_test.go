@@ -84,11 +84,11 @@ func localRemote(t *testing.T, cloneURL string) string {
 func getProject(t *testing.T, repo *url.URL, update bool) error {
 	t.Helper()
 	c := getCmdContext{
-		WorkingDir:   getLocalDir(repo),
+		workingDir:   getLocalDir(repo),
 		shellCommand: newShellCmd,
-		CmdEchoFunc:  func(string, string) {},
-		Stdout:       io.Discard,
-		Stderr:       io.Discard,
+		cmdEchoFunc:  func(string, string) {},
+		stdout:       io.Discard,
+		stderr:       io.Discard,
 	}
 	return c.doGet(repo, "", update)
 }
@@ -216,7 +216,7 @@ func TestGetChecksOutRefInClone(t *testing.T) {
 	for _, ref := range []string{"v1.0.0", "topic", first, "missing"} {
 		t.Run(ref, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "project's clone")
-			c := getCmdContext{WorkingDir: dest, shellCommand: newShellCmd, CmdEchoFunc: func(string, string) {}, Stderr: io.Discard}
+			c := getCmdContext{workingDir: dest, shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stderr: io.Discard}
 			err := c.doGet(repo, ref, false)
 			if branch := git(t, caller, "branch", "--show-current"); branch != "caller" {
 				t.Fatalf("checkout changed the calling repository to %q", branch)
@@ -233,8 +233,8 @@ func TestGetChecksOutRefInClone(t *testing.T) {
 			if got := git(t, dest, "rev-parse", "HEAD"); got != first {
 				t.Errorf("HEAD = %s, want %s", got, first)
 			}
-			if c.WorkingDir != dest {
-				t.Errorf("working directory = %q, want %q", c.WorkingDir, dest)
+			if c.workingDir != dest {
+				t.Errorf("working directory = %q, want %q", c.workingDir, dest)
 			}
 		})
 	}
@@ -267,7 +267,7 @@ func TestGetSubmodulesFollowRequestedRef(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "project")
-			c := getCmdContext{WorkingDir: dest, shellCommand: newShellCmd, CmdEchoFunc: func(string, string) {}, Stderr: io.Discard}
+			c := getCmdContext{workingDir: dest, shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stderr: io.Discard}
 			if tc.update {
 				if err := c.doGet(repo, "", false); err != nil {
 					t.Fatal(err)
@@ -293,7 +293,7 @@ func TestGetSubmodulesFollowRequestedRef(t *testing.T) {
 	for _, ref := range []string{"v1", "unavailable"} {
 		t.Run("unavailable default/"+ref, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "project")
-			c := getCmdContext{WorkingDir: dest, shellCommand: newShellCmd, CmdEchoFunc: func(string, string) {}, Stderr: io.Discard}
+			c := getCmdContext{workingDir: dest, shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stderr: io.Discard}
 			err := c.doGet(repo, ref, false)
 			if ref == "unavailable" {
 				if err == nil || !strings.Contains(err.Error(), "submodule update") {
@@ -319,9 +319,9 @@ func TestGetUpdateToTagSkipsUpstreamMerge(t *testing.T) {
 	if err := getProject(t, repo, false); err != nil {
 		t.Fatal(err)
 	}
-	c := getCmdContext{WorkingDir: getLocalDir(repo), shellCommand: newShellCmd, CmdEchoFunc: func(string, string) {}, Stderr: io.Discard}
+	c := getCmdContext{workingDir: getLocalDir(repo), shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stderr: io.Discard}
 	if err := c.doGet(repo, "v1", true); err != nil {
 		t.Fatal(err)
 	}
-	checkFile(t, filepath.Join(c.WorkingDir, "tracked"), "original")
+	checkFile(t, filepath.Join(c.workingDir, "tracked"), "original")
 }
