@@ -83,6 +83,10 @@ func TestGitlabGroupPagination(t *testing.T) {
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		page := r.URL.Query().Get("page")
 		resp := apiResponse(http.StatusOK, `[{"web_url":"https://git.example.org/team/p`+page+`"}]`)
+		resp.Header.Set("X-Total", "201")
+		if page == "2" {
+			resp.Header.Set("X-Total", "202") // skipped speculative result
+		}
 		if page == "1" {
 			resp.Header.Set("X-Next-Page", "3")
 		}

@@ -100,11 +100,15 @@ func TestGitlabPartialListingPreventsTidy(t *testing.T) {
 		name                       string
 		status                     int
 		current, firstTotal, total string
+		firstItems, items          string
 	}{
-		{"missing page", 404, "2", "2", "2"},
-		{"wrong page", 200, "1", "2", "2"},
-		{"changed total", 200, "2", "2", "1"},
-		{"early end", 200, "2", "3", "3"},
+		{"missing page", 404, "2", "2", "2", "", ""},
+		{"wrong page", 200, "1", "2", "2", "", ""},
+		{"changed page count", 200, "2", "2", "1", "", ""},
+		{"early end", 200, "2", "3", "3", "", ""},
+		{"project added", 200, "2", "2", "2", "151", "150"},
+		{"project removed", 200, "2", "2", "2", "150", "151"},
+		{"all projects removed", 200, "2", "", "", "150", "0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := t.TempDir()
@@ -120,11 +124,13 @@ func TestGitlabPartialListingPreventsTidy(t *testing.T) {
 					resp := apiResponse(200, `[{"web_url":"https://git.example.org/team/first","http_url_to_repo":"https://git.example.org/team/first.git"}]`)
 					resp.Header.Set("X-Next-Page", "2")
 					resp.Header.Set("X-Total-Pages", tc.firstTotal)
+					resp.Header.Set("X-Total", tc.firstItems)
 					return resp, nil
 				case "2":
 					resp := apiResponse(tc.status, "[]")
 					resp.Header.Set("X-Page", tc.current)
 					resp.Header.Set("X-Total-Pages", tc.total)
+					resp.Header.Set("X-Total", tc.items)
 					return resp, nil
 				default:
 					return apiResponse(200, "[]"), nil
@@ -142,6 +148,40 @@ func TestGitlabPartialListingPreventsTidy(t *testing.T) {
 			}
 			checkFile(t, notes, "local")
 			checkAbsent(t, filepath.Join(w, trashDir))
+		})
+	}
+}
+
+func TestGitlabItemCountsAcrossPages(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		counts  [3]int
+		wantErr bool
+	}{
+		{"consistent", [3]int{250, 250, 250}, false},
+		{"missing middle header", [3]int{250, 0, 250}, false},
+		{"changed after missing header", [3]int{250, 0, 251}, true},
+		{"first header missing", [3]int{0, 250, 249}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repos := make(chan RemoteRepo, 3)
+			err := listGitlabProjects(context.Background(), repos, func(_ context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
+				if page > 3 {
+					return nil, nil, gitlab.ErrNotFound
+				}
+				resp := &gitlab.Response{TotalItems: tc.counts[page-1]}
+				if page < 3 {
+					resp.NextPage = page + 1
+				}
+				return []*gitlab.Project{{WebURL: "https://git.example.org/team/p" + strconv.Itoa(page)}}, resp, nil
+			})
+			if tc.wantErr {
+				if err == nil || len(repos) != 2 {
+					t.Fatalf("expected failure before emitting page 3, got %d repos and %v", len(repos), err)
+				}
+			} else if err != nil || len(repos) != 3 {
+				t.Fatalf("expected all three pages, got %d repos and %v", len(repos), err)
+			}
 		})
 	}
 }

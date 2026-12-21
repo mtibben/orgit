@@ -84,6 +84,7 @@ func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch fetc
 	// still occupy a slot until consumed, so a stalled page bounds read-ahead.
 	pending := make(map[int]*gitlabRequest)
 	results := make(chan gitlabPage, gitlabPageLimit)
+	itemCount := -1
 	for page, last := 1, 0; page != 0; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -131,6 +132,15 @@ func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch fetc
 		next, total, err := req.result.pagination(last)
 		if err != nil {
 			return err
+		}
+		// Offset pages can skip or repeat projects even when the page count
+		// stays constant. Compare only confirmed pages, ignoring absent totals.
+		r := req.result.response
+		if r.TotalItems != 0 || (r.Response != nil && r.Header.Get("X-Total") != "") {
+			if itemCount >= 0 && itemCount != r.TotalItems {
+				return fmt.Errorf("GitLab project count changed from %d to %d on page %d", itemCount, r.TotalItems, page)
+			}
+			itemCount = r.TotalItems
 		}
 		if next == 0 {
 			stop()
