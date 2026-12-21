@@ -18,6 +18,10 @@ import (
 )
 
 func TestProviderClientLifetime(t *testing.T) {
+	authHome(t)
+	t.Setenv("GH_TOKEN", "test-token")
+	t.Setenv("GITLAB_HOST", "git.example.org")
+	t.Setenv("GITLAB_TOKEN", "test-token")
 	resolve := func(name string) RepoProvider {
 		t.Helper()
 		p, err := RepoProviderFor(name)
@@ -30,14 +34,19 @@ func TestProviderClientLifetime(t *testing.T) {
 	useProvider(t, NewGithubRepoProvider())
 	gh := resolve("github.com/team").(GithubRepoProvider)
 	nextGH := resolve("github.com/team").(GithubRepoProvider)
-	if gh.client == nil || gh.getClient() != gh.client || gh.client == nextGH.client {
+	first := gh.client
+	if err := gh.initClient(context.Background()); err != nil || first == nil || first != gh.client || first == nextGH.client {
 		t.Fatal("expected one GitHub client per sync")
 	}
 
 	useProvider(t, NewGitlabRepoProvider("git.example.org"))
 	gl := resolve("git.example.org/team").(GitlabRepoProvider)
-	client, err := gl.getClient()
+	client := gl.client
+	err := gl.initClient(context.Background())
 	nextGL := resolve("git.example.org/team").(GitlabRepoProvider)
+	if !gl.authenticated || !nextGL.authenticated {
+		t.Fatal("expected both GitLab clients to use the configured token")
+	}
 	if err != nil || gl.client == nil || client != gl.client || client == nextGL.client {
 		t.Fatalf("expected one GitLab client per sync, got error %v", err)
 	}
@@ -68,6 +77,7 @@ func (g *requestGate) enter(ctx context.Context) error {
 
 func TestGitlabConcurrentPagination(t *testing.T) {
 	gl := NewGitlabRepoProvider("git.example.org")
+	gl.authenticated = true
 	for name, list := range map[string]func(context.Context, *gitlab.Client, string, bool, chan RemoteRepo) error{
 		"group": gl.ListReposByOrg, "user": gl.ListReposByUser,
 	} {
@@ -78,6 +88,9 @@ func TestGitlabConcurrentPagination(t *testing.T) {
 			gate := requestGate{limit: 3, ready: make(chan struct{})}
 			later := make(chan struct{}, 2)
 			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("Authorization") != "Bearer test-token" || r.URL.Query().Get("min_access_level") != "30" {
+					return nil, errors.New("missing authentication or Developer access filter")
+				}
 				page, err := strconv.Atoi(r.URL.Query().Get("page"))
 				if err != nil || page < 1 || page > pages {
 					return nil, fmt.Errorf("unexpected page %d", page)
@@ -107,7 +120,7 @@ func TestGitlabConcurrentPagination(t *testing.T) {
 				}
 				return resp, nil
 			})
-			client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
+			client, err := newGitlabClient("test-token", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 			if err != nil {
 				t.Fatal(err)
 			}
