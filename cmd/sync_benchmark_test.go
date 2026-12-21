@@ -18,21 +18,32 @@ import (
 const benchmarkLatency = 5 * time.Millisecond
 
 func BenchmarkGitlabDiscovery(b *testing.B) {
+	b.Run("known-total", func(b *testing.B) { benchmarkGitlabPages(b, true) })
+	b.Run("unknown-total", func(b *testing.B) { benchmarkGitlabPages(b, false) })
+}
+
+func benchmarkGitlabPages(b *testing.B, knownTotal bool) {
 	const pages = 16
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		page, err := strconv.Atoi(r.URL.Query().Get("page"))
 		if err != nil {
 			return nil, err
 		}
-		time.Sleep(benchmarkLatency)
+		select {
+		case <-time.After(benchmarkLatency):
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
 		resp := apiResponse(http.StatusOK, "[]")
-		resp.Header.Set("X-Total-Pages", strconv.Itoa(pages))
+		if knownTotal {
+			resp.Header.Set("X-Total-Pages", strconv.Itoa(pages))
+		}
 		if page < pages {
 			resp.Header.Set("X-Next-Page", strconv.Itoa(page+1))
 		}
 		return resp, nil
 	})
-	client, err := gitlab.NewClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
+	client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/google/go-github/v57/github"
 	netrc "github.com/jdx/go-netrc"
@@ -272,7 +271,7 @@ func (gl GitlabRepoProvider) getClient() (*gitlab.Client, error) {
 		options = append(options, gitlab.WithCustomLogger(log.New(os.Stderr, "", log.LstdFlags)))
 	}
 
-	client, err := gitlab.NewClient(gitlabToken, options...)
+	client, err := newGitlabClient(gitlabToken, options...)
 	if err != nil {
 		return nil, fmt.Errorf("error creating gitlab client: %w", err)
 	}
@@ -338,82 +337,6 @@ func (gl GitlabRepoProvider) ListReposByUser(ctx context.Context, client *gitlab
 		options.Page = page
 		return client.Projects.ListUserProjects(user, &options, gitlab.WithContext(ctx))
 	})
-}
-
-const gitlabPageLimit = 3
-
-type gitlabPage struct {
-	projects []*gitlab.Project
-	response *gitlab.Response
-}
-
-type fetchGitlabPage func(context.Context, int) ([]*gitlab.Project, *gitlab.Response, error)
-
-func listGitlabProjects(ctx context.Context, repos chan<- RemoteRepo, fetch fetchGitlabPage) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	var requests sync.WaitGroup
-	defer func() {
-		cancel(nil)
-		requests.Wait()
-	}()
-
-	// Each request owns a buffered result slot. Consume slots in page order
-	// so a slow response cannot cause unbounded read-ahead or reorder repos.
-	var pending []<-chan gitlabPage
-	for page, last := 1, 1; page != 0; {
-		for len(pending) < gitlabPageLimit && page+len(pending) <= last {
-			if err := context.Cause(ctx); err != nil {
-				return err
-			}
-			number := page + len(pending)
-			result := make(chan gitlabPage, 1)
-			pending = append(pending, result)
-			requests.Add(1)
-			go func() {
-				defer requests.Done()
-				projects, resp, err := fetch(ctx, number)
-				if err != nil {
-					cancel(err)
-					return
-				}
-				result <- gitlabPage{projects, resp}
-			}()
-		}
-
-		var current gitlabPage
-		select {
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		case current = <-pending[0]:
-			pending = pending[1:]
-		}
-		next := current.response.NextPage
-		// Fail closed rather than let tidy act on a partial listing.
-		last = max(last, current.response.TotalPages)
-		if (next != 0 && next <= page) || (page < last && next != page+1) {
-			return fmt.Errorf("inconsistent GitLab pagination after page %d (next %d)", page, next)
-		}
-		for _, project := range current.projects {
-			if project.RepositoryAccessLevel == "disabled" {
-				continue
-			}
-			repo := RemoteRepo{
-				RepoName:      MustParseRepoName(project.WebURL),
-				CloneUrl:      project.HTTPURLToRepo,
-				IsArchived:    project.Archived,
-				DefaultBranch: project.DefaultBranch,
-			}
-			select {
-			case repos <- repo:
-			case <-ctx.Done():
-				return context.Cause(ctx)
-			}
-		}
-		// GitLab can omit the total. In that case only the explicit next
-		// page is known to exist, and page numbers need not be contiguous.
-		page, last = next, max(next, last)
-	}
-	return context.Cause(ctx)
 }
 
 func (gl GitlabRepoProvider) GetRepo(ctx context.Context, repoName string) (RemoteRepo, error) {

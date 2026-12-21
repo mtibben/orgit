@@ -82,33 +82,32 @@ func TestGitlabConcurrentPagination(t *testing.T) {
 				if err != nil || page < 1 || page > pages {
 					return nil, fmt.Errorf("unexpected page %d", page)
 				}
-				if page > 1 {
-					defer gate.active.Add(-1)
-					if err := gate.enter(r.Context()); err != nil {
-						return nil, err
-					}
-					// Complete both later requests before releasing page 2.
-					switch page {
-					case 2:
-						for range 2 {
-							select {
-							case <-later:
-							case <-r.Context().Done():
-								return nil, r.Context().Err()
-							}
+				defer gate.active.Add(-1)
+				if err := gate.enter(r.Context()); err != nil {
+					return nil, err
+				}
+				// Complete both later requests before releasing page 1.
+				switch page {
+				case 1:
+					for range 2 {
+						select {
+						case <-later:
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
 						}
-					case 3, 4:
-						defer func() { later <- struct{}{} }()
 					}
+				case 2, 3:
+					defer func() { later <- struct{}{} }()
 				}
 				resp := apiResponse(http.StatusOK, fmt.Sprintf(`[{"web_url":"https://git.example.org/team/p%d"}]`, page))
 				resp.Header.Set("X-Total-Pages", strconv.Itoa(pages))
+				resp.Header.Set("RateLimit-Limit", "6000")
 				if page < pages {
 					resp.Header.Set("X-Next-Page", strconv.Itoa(page+1))
 				}
 				return resp, nil
 			})
-			client, err := gitlab.NewClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
+			client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -165,8 +164,7 @@ func TestGitlabIncompletePagination(t *testing.T) {
 	for _, next := range []int{0, 1, 3} {
 		err := listGitlabProjects(context.Background(), make(chan RemoteRepo), func(_ context.Context, page int) ([]*gitlab.Project, *gitlab.Response, error) {
 			if page != 1 {
-				t.Errorf("unexpected request for page %d", page)
-				return nil, nil, errors.New("unexpected page")
+				return nil, &gitlab.Response{}, nil
 			}
 			return nil, &gitlab.Response{NextPage: next, TotalPages: 3}, nil
 		})

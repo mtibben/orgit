@@ -5,8 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,19 +40,15 @@ func TestGitlabListingCancellation(t *testing.T) {
 		"group": gl.ListReposByOrg, "user": gl.ListReposByUser,
 	} {
 		t.Run(name, func(t *testing.T) {
-			started := make(chan struct{})
-			release := make(chan struct{})
-			defer close(release)
+			started := make(chan struct{}, 3)
+			var stopped atomic.Int32
 			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				close(started)
-				select {
-				case <-r.Context().Done():
-					return nil, r.Context().Err()
-				case <-release:
-					return nil, context.Canceled
-				}
+				started <- struct{}{}
+				<-r.Context().Done()
+				stopped.Add(1)
+				return nil, r.Context().Err()
 			})
-			client, err := gitlab.NewClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
+			client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -60,14 +56,19 @@ func TestGitlabListingCancellation(t *testing.T) {
 			defer cancel()
 			result := make(chan error, 1)
 			go func() { result <- list(ctx, client, "group", true, make(chan RemoteRepo)) }()
-			select {
-			case <-started:
-			case <-time.After(3 * time.Second):
-				t.Fatal("request never started")
+			for range 3 {
+				select {
+				case <-started:
+				case <-time.After(3 * time.Second):
+					t.Fatal("expected three eager requests before the first response")
+				}
 			}
 			cancel()
 			select {
 			case err := <-result:
+				if stopped.Load() != 3 {
+					t.Fatalf("only %d requests stopped before return", stopped.Load())
+				}
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("expected cancellation, got %v", err)
 				}
@@ -79,26 +80,25 @@ func TestGitlabListingCancellation(t *testing.T) {
 }
 
 func TestGitlabGroupPagination(t *testing.T) {
-	var pages []string
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		page := r.URL.Query().Get("page")
-		pages = append(pages, page)
-		header := make(http.Header)
+		resp := apiResponse(http.StatusOK, `[{"web_url":"https://git.example.org/team/p`+page+`"}]`)
 		if page == "1" {
-			header.Set("X-Next-Page", "3")
+			resp.Header.Set("X-Next-Page", "3")
 		}
-		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+		return resp, nil
 	})
-	client, err := gitlab.NewClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
+	client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	gl := NewGitlabRepoProvider("git.example.org")
-	if err := gl.ListReposByOrg(context.Background(), client, "group", true, make(chan RemoteRepo)); err != nil {
+	repos := make(chan RemoteRepo, 5)
+	if err := gl.ListReposByOrg(context.Background(), client, "group", true, repos); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(pages, []string{"1", "3"}) {
-		t.Errorf("requested pages %v, want [1 3]", pages)
+	if len(repos) != 2 || (<-repos).RepoName.Path != "team/p1" || (<-repos).RepoName.Path != "team/p3" {
+		t.Error("expected only pages 1 and 3, in order")
 	}
 }
 
@@ -210,7 +210,7 @@ func TestGitlabUserFallbackAndLookup(t *testing.T) {
 		}
 	})
 	gl := NewGitlabRepoProvider("git.example.org")
-	client, err := gitlab.NewClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
+	client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +242,7 @@ func TestGitlabUserFallbackAndLookup(t *testing.T) {
 func TestGitlabPartialGroupListingFails(t *testing.T) {
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/api/v4/groups/team/projects" {
-			t.Fatalf("unexpected fallback request %s", r.URL)
+			t.Errorf("unexpected fallback request %s", r.URL)
 		}
 		if r.URL.Query().Get("page") == "1" {
 			resp := apiResponse(http.StatusOK, `[{
@@ -255,7 +255,7 @@ func TestGitlabPartialGroupListingFails(t *testing.T) {
 		return apiResponse(http.StatusNotFound, "{}"), nil
 	})
 	gl := NewGitlabRepoProvider("git.example.org")
-	client, err := gitlab.NewClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
+	client, err := newGitlabClient("", gitlab.WithHTTPClient(&http.Client{Transport: transport}))
 	if err != nil {
 		t.Fatal(err)
 	}
