@@ -55,6 +55,24 @@ orgit sync github.com/my-org             # Clone all repos from the remote org i
 orgit list                               # List all local repos in the workspace
 ```
 
+### Check repository status
+
+Use `orgit list --status` to see branches and uncommitted changes across your workspace.
+
+```text
+REPOSITORY                BRANCH                 STATUS
+github.com/example/api    main                   clean
+github.com/example/cli    main                   ↑2 ↓4
+github.com/example/tools  detached@a1b2c3d4e5f6  1 staged
+github.com/example/web    feature/ui             3 modified, 1 untracked
+```
+
+`↑2 ↓4` means the branch is two commits ahead of its upstream and four commits behind. The counts use local tracking information, so they reflect the last fetch. The command checks up to eight repositories at once without fetching.
+
+Combine `--status` with `--dirty` to show only repositories with staged, modified, untracked or conflicted files. A file with staged and unstaged edits counts in both categories. Commits ahead or behind alone don't make a repository dirty.
+
+Use `--archived` to inspect archived repositories or `--full-path` to print absolute paths. Without `--status`, `orgit list` still prints one path per line for use in scripts. If a status check fails, orgit prints the other results, reports the error on stderr and exits with a nonzero status.
+
 
 ## Configuration
 
@@ -112,7 +130,8 @@ If you wish to use SSH transport instead of HTTPS, you can override the URL in y
  - ~handle moved repos~
  - ~reuse moved checkouts before cloning~ done
  - ~report skipped repositories separately in sync statistics~ done
- - list --status --tree
+ - ~list --status~ done
+ - list --tree
  - oauth2 authentication
  - `@latest` = the tag with the highest semver version
  - better tests
