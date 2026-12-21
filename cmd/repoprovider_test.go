@@ -25,6 +25,7 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestGitlabAPIHost(t *testing.T) {
+	authHome(t)
 	t.Setenv("GITLAB_HOST", "git.example.org")
 	t.Setenv("GITLAB_TOKEN", "test-token")
 	gl := NewGitlabRepoProvider("git.example.org")

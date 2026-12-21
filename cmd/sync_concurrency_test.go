@@ -18,6 +18,7 @@ import (
 )
 
 func TestProviderClientLifetime(t *testing.T) {
+	authHome(t)
 	t.Setenv("GH_TOKEN", "test-token")
 	t.Setenv("GITLAB_HOST", "git.example.org")
 	t.Setenv("GITLAB_TOKEN", "test-token")
@@ -43,6 +44,9 @@ func TestProviderClientLifetime(t *testing.T) {
 	client := gl.client
 	err := gl.initClient(context.Background())
 	nextGL := resolve("git.example.org/team").(GitlabRepoProvider)
+	if !gl.authenticated || !nextGL.authenticated {
+		t.Fatal("expected both GitLab clients to use the configured token")
+	}
 	if err != nil || gl.client == nil || client != gl.client || client == nextGL.client {
 		t.Fatalf("expected one GitLab client per sync, got error %v", err)
 	}

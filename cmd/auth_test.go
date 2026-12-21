@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -278,6 +280,67 @@ func TestAPIRejectsCrossOriginRedirect(t *testing.T) {
 				t.Fatalf("redirect followed = %v, error = %v", followed, err)
 			}
 		})
+	}
+}
+
+func TestRejectedAPIRedirectKeepsCredentialsPrivate(t *testing.T) {
+	const secret = "example-signed-value"
+	t.Setenv("GH_TOKEN", "test-token")
+	for _, provider := range []string{"github", "gitlab"} {
+		for _, tc := range []struct {
+			name, target string
+			requests     int
+		}{
+			{"cross-origin", "https://login.example.org/sso?signature=" + secret, 1},
+			{"invalid escape", "https://login.example.org/%zz?signature=" + secret, 1},
+			{"redirect limit", "/loop?signature=" + secret, 10},
+		} {
+			t.Run(provider+"/"+tc.name, func(t *testing.T) {
+				var debug bytes.Buffer
+				requests := 0
+				transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					requests++
+					if requests > tc.requests {
+						return nil, errors.New("unexpected additional request")
+					}
+					// Some servers repeat the signed redirect URL in the response body.
+					resp := apiResponse(http.StatusFound, fmt.Sprintf(`{"message":%q}`, tc.target))
+					resp.Header.Set("Location", tc.target)
+					return resp, nil
+				})
+				var p RepoProvider
+				if provider == "github" {
+					original := http.DefaultTransport
+					t.Cleanup(func() { http.DefaultTransport = original })
+					http.DefaultTransport = transport
+					p = NewGithubRepoProvider()
+				} else {
+					gl := NewGitlabRepoProvider("gitlab.com")
+					client, err := newGitlabClient("test-token",
+						gitlab.WithHTTPClient(apiHTTPClient(transport)),
+						gitlab.WithCustomLogger(log.New(&debug, "", 0)),
+						gitlab.WithCustomRetryMax(0))
+					if err != nil {
+						t.Fatal(err)
+					}
+					gl.client = client
+					p = gl
+				}
+				_, err := p.GetRepo(context.Background(), "team/project")
+				if requests != tc.requests {
+					t.Errorf("got %d requests, want %d", requests, tc.requests)
+				}
+				if err == nil || !strings.Contains(err.Error(), "302") || strings.Contains(err.Error(), secret) {
+					t.Error("expected a redirect error with the status and no signed URL")
+				}
+				if provider == "gitlab" && debug.Len() == 0 {
+					t.Error("expected GitLab debug output")
+				}
+				if strings.Contains(debug.String(), secret) {
+					t.Error("signed URL leaked to debug log")
+				}
+			})
+		}
 	}
 }
 

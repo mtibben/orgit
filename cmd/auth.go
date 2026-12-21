@@ -128,14 +128,42 @@ func cliToken(ctx context.Context, host string) (string, error) {
 	return "", nil
 }
 
+func apiHTTPClient(transport http.RoundTripper) *http.Client {
+	return &http.Client{Transport: apiTransport{transport}, CheckRedirect: checkAPIRedirect}
+}
+
+type apiTransport struct{ http.RoundTripper }
+
+func (t apiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if err == nil && isRedirectStatus(resp.StatusCode) {
+		// net/http parses Location before CheckRedirect and quotes the full
+		// value on parse errors. Leave invalid redirects for apiError instead.
+		if loc := resp.Header.Get("Location"); loc != "" {
+			if _, err := req.URL.Parse(loc); err != nil {
+				resp.Header.Del("Location")
+			}
+		}
+	}
+	return resp, err
+}
+
+func isRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
 // Follow repository moves within the API, but never forward authentication
 // to a different server or a plaintext endpoint.
 func checkAPIRedirect(req *http.Request, via []*http.Request) error {
-	if req.URL.Scheme != "https" || req.URL.Host != via[0].URL.Host {
-		return errors.New("refusing API redirect to a different origin")
-	}
-	if len(via) >= 10 {
-		return errors.New("too many API redirects")
+	if req.URL.Scheme != "https" || req.URL.Host != via[0].URL.Host || len(via) >= 10 {
+		// net/http includes the Location URL in ordinary redirect errors.
+		// Return the response so neither SDK logs a signed URL.
+		return http.ErrUseLastResponse
 	}
 	return nil
 }

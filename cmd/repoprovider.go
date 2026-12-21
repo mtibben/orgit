@@ -47,6 +47,10 @@ func apiError(err error, resp *http.Response) error {
 	if resp == nil {
 		return err
 	}
+	if isRedirectStatus(resp.StatusCode) {
+		// The response body can echo the redirect target too.
+		return fmt.Errorf("refused API redirect (HTTP %d)", resp.StatusCode)
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return errors.New("API authentication failed (HTTP 401), check the token or CLI login for this host")
 	}
@@ -143,7 +147,7 @@ func (gh *GithubRepoProvider) initClient(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	gh.client = github.NewClient(&http.Client{CheckRedirect: checkAPIRedirect})
+	gh.client = github.NewClient(apiHTTPClient(http.DefaultTransport))
 	if token != "" {
 		gh.client = gh.client.WithAuthToken(token)
 	}
@@ -302,11 +306,9 @@ func (gl *GitlabRepoProvider) initClient(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	httpClient := cleanhttp.DefaultPooledClient()
-	httpClient.CheckRedirect = checkAPIRedirect
 	options := []gitlab.ClientOptionFunc{
 		gitlab.WithBaseURL("https://" + gl.host),
-		gitlab.WithHTTPClient(httpClient),
+		gitlab.WithHTTPClient(apiHTTPClient(cleanhttp.DefaultPooledTransport())),
 	}
 	if logLevelFlag == "debug" {
 		options = append(options, gitlab.WithCustomLogger(log.New(os.Stderr, "", log.LstdFlags)))
