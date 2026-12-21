@@ -222,8 +222,9 @@ func lookupMove(ctx context.Context, provider RepoProvider, name string) (string
 // Check the whole plan before moving the first checkout. An existing
 // destination or two old names for the same project require manual resolution.
 func (plan tidyPlan) validate(ctx context.Context) error {
-	claimed := make(map[string]string)
-	for _, moves := range [][]workspaceMove{plan.renames, plan.trash} {
+	claimed := make(map[string]string, len(plan.renames)+len(plan.trash))
+	batches := [][]workspaceMove{plan.renames, plan.trash}
+	for _, moves := range batches {
 		for _, move := range moves {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -232,7 +233,14 @@ func (plan tidyPlan) validate(ctx context.Context) error {
 				return fmt.Errorf("cannot move both %q and %q to %q", previous, move.from, move.to)
 			}
 			claimed[move.to] = move.from
-			if err := move.checkDestination(); err != nil {
+		}
+	}
+	for _, moves := range batches {
+		for _, move := range moves {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := move.checkDestination(claimed); err != nil {
 				return err
 			}
 		}
@@ -240,11 +248,29 @@ func (plan tidyPlan) validate(ctx context.Context) error {
 	return nil
 }
 
-func (move workspaceMove) checkDestination() error {
+func (move workspaceMove) checkDestination(claimed map[string]string) error {
 	if err := checkWorkspacePath(move.to); err != nil {
 		return err
 	}
-	dst, err := os.Lstat(filepath.Join(getWorkspaceDir(), move.to))
+	workspace := getWorkspaceDir()
+	// Concurrent lookups can reveal a destination after the walk has
+	// already passed its parent. Check both repositories and worktrees
+	// before approving the plan and again immediately before the rename.
+	if !strings.HasPrefix(move.to, trashDir+"/") {
+		for parent := path.Dir(move.to); parent != "."; parent = path.Dir(parent) {
+			if _, exists := claimed[parent]; exists {
+				return fmt.Errorf("cannot move %q inside another planned checkout at %q", move.from, parent)
+			}
+			_, err := os.Lstat(filepath.Join(workspace, parent, ".git"))
+			if err == nil {
+				return fmt.Errorf("cannot move %q inside an existing repository at %q", move.from, parent)
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	dst, err := os.Lstat(filepath.Join(workspace, move.to))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -298,7 +324,7 @@ func applyMoves(ctx context.Context, moves []workspaceMove, logger *ProgressLogg
 			return err
 		}
 		// A destination can appear while Git jobs are running.
-		if err := move.checkDestination(); err != nil {
+		if err := move.checkDestination(nil); err != nil {
 			return err
 		}
 		src := filepath.Join(getWorkspaceDir(), move.from)
