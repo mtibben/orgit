@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/egymgmbh/go-prefix-writer/prefixer"
@@ -26,14 +25,8 @@ type ProgressLogger struct {
 	LogRealtimeProgress bool
 	LogInfo             bool
 
-	statsTotal           atomic.Int32
-	statsComplete        atomic.Int32
-	statsIgnored         atomic.Int32
-	statsIgnoredArchived atomic.Int32
-	statsErrors          atomic.Int32
-	statsArchived        atomic.Int32
-
 	mu                       sync.Mutex
+	stats                    syncStats
 	activity                 string
 	stateProgressLineRunning bool
 }
@@ -87,68 +80,95 @@ func (p *ProgressLogger) EventExecCmd(cmd, dir string) {
 	}
 }
 
-func (p *ProgressLogger) AddTotalToProgress(n int32) {
-	p.statsTotal.Add(n)
-	p.PrintProgressLine()
+// All counts and progress output share the logger mutex so each line
+// describes a consistent snapshot, even when several workers finish at once.
+type syncStats struct {
+	total, cloned, updated, skipped, archived, failed int
+}
+
+func (s syncStats) processed() int {
+	return s.cloned + s.updated + s.archived + s.failed
+}
+
+func (s syncStats) summary(status string) string {
+	unit := "repositories"
+	if s.total == 1 {
+		unit = "repository"
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "Sync %s: %d %s\n", status, s.total, unit)
+	for _, outcome := range []struct {
+		count int
+		label string
+	}{
+		{s.cloned, "cloned"},
+		{s.updated, "updated"},
+		{s.skipped, "skipped"},
+		{s.archived, "archived"},
+		{s.failed, "failed"},
+		{s.total - s.processed() - s.skipped, "unfinished"},
+	} {
+		if outcome.count > 0 {
+			fmt.Fprintf(&out, "  %d %s\n", outcome.count, outcome.label)
+		}
+	}
+	return out.String()
+}
+
+func (p *ProgressLogger) AddTotalToProgress(n int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stats.total += n
+	p.printProgressLine()
+}
+
+func (p *ProgressLogger) record(counter *int, outcome, localDir string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	*counter++
+	if p.LogSyncedRepo {
+		p.info(outcome + " " + localDir)
+		return
+	}
+	p.printProgressLine()
 }
 
 func (p *ProgressLogger) EventArchivedRepo(localDir string) {
-	p.statsArchived.Add(1)
-	if p.LogSyncedRepo {
-		p.Info("archived " + localDir)
-		return
-	}
-	p.PrintProgressLine()
+	p.record(&p.stats.archived, "archived", localDir)
 }
 
-func (p *ProgressLogger) EventSyncedRepoError(localDir string) {
-	p.statsErrors.Add(1)
+func (p *ProgressLogger) EventSyncedRepoError(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stats.failed++
+	p.info(err.Error())
 }
 
 func (p *ProgressLogger) EventUpdatedRepo(localDir string) {
-	p.statsComplete.Add(1)
-	if p.LogSyncedRepo {
-		p.Info("updated " + localDir)
-		return
-	}
-	p.PrintProgressLine()
+	p.record(&p.stats.updated, "updated", localDir)
 }
 
 func (p *ProgressLogger) EventSkippedRepo(localDir string) {
-	p.statsComplete.Add(1)
-	if p.LogSyncedRepo {
-		p.Info("skipped " + localDir)
-		return
-	}
-	p.PrintProgressLine()
-}
-
-func (p *ProgressLogger) EventIgnoredRepo(localDir string) {
-	p.statsIgnored.Add(1)
-	p.PrintProgressLine()
-}
-
-func (p *ProgressLogger) EventIgnoredArchivedRepo(localDir string) {
-	p.statsIgnoredArchived.Add(1)
-	p.statsTotal.Add(-1)
-	p.PrintProgressLine()
+	p.record(&p.stats.skipped, "skipped", localDir)
 }
 
 func (p *ProgressLogger) EventClonedRepo(localDir string) {
-	p.statsComplete.Add(1)
-	if p.LogSyncedRepo {
-		p.Info("cloned " + localDir)
-		return
-	}
-	p.PrintProgressLine()
+	p.record(&p.stats.cloned, "cloned", localDir)
 }
 
-func (p *ProgressLogger) EndProgressLine(doneMsg string) {
+func (p *ProgressLogger) EndProgressLine(status string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.printProgressLine(" " + doneMsg + "\n")
+	if p.LogInfo {
+		clear := ""
+		if p.stateProgressLineRunning {
+			clear = ansiClearLine
+		}
+		p.Printer.Print(clear, p.stats.summary(status))
+	}
 	p.LogRealtimeProgress = false
 	p.stateProgressLineRunning = false
+	p.activity = ""
 }
 
 func (p *ProgressLogger) SetActivity(activity string) {
@@ -183,45 +203,40 @@ func (p *ProgressLogger) info(s string) {
 		lastChar = ansiSaveCursorPosition
 	}
 	p.Printer.Printf("%s%s\n%s", firstChar, s, lastChar)
-	p.printProgressLine("")
+	p.printProgressLine()
 }
 
-func (p *ProgressLogger) PrintProgressLine() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.printProgressLine("")
-}
-
-func (p *ProgressLogger) printProgressLine(suffix string) {
-	if p.LogRealtimeProgress {
-		total := p.statsTotal.Load()
-		if total > 0 || p.stateProgressLineRunning {
-			firstChar := ansiClearLine
-			if !p.stateProgressLineRunning {
-				firstChar = ansiSaveCursorPosition
-			}
-			p.stateProgressLineRunning = true
-			p.Printer.Printf("%sSyncing repos... %d/%d%s%s", firstChar, p.statsComplete.Load(), total, p.statsStr(), suffix)
+func (p *ProgressLogger) printProgressLine() {
+	if !p.LogRealtimeProgress {
+		return
+	}
+	s := p.stats
+	total := s.total - s.skipped
+	if total == 0 {
+		if p.stateProgressLineRunning {
+			p.Printer.Print(ansiClearLine)
+			p.stateProgressLineRunning = false
 		}
+		return
 	}
-}
-
-func (p *ProgressLogger) statsStr() string {
-	stats := []string{}
-
-	numArchived := p.statsArchived.Load()
-	if numArchived >= 1 {
-		stats = append(stats, fmt.Sprintf("%d archived", numArchived))
+	firstChar := ansiClearLine
+	if !p.stateProgressLineRunning {
+		firstChar = ansiSaveCursorPosition
 	}
-	numErrors := p.statsErrors.Load()
-	if numErrors == 1 {
-		stats = append(stats, "1 error")
-	} else if numErrors > 1 {
-		stats = append(stats, fmt.Sprintf("%d errors", numErrors))
+	p.stateProgressLineRunning = true
+	var details []string
+	if s.skipped > 0 {
+		details = append(details, fmt.Sprintf("%d skipped", s.skipped))
 	}
-
-	if len(stats) > 0 {
-		return fmt.Sprintf(" (%s)", strings.Join(stats, ", "))
+	if s.archived > 0 {
+		details = append(details, fmt.Sprintf("%d archived", s.archived))
 	}
-	return ""
+	if s.failed > 0 {
+		details = append(details, fmt.Sprintf("%d failed", s.failed))
+	}
+	line := fmt.Sprintf("Syncing repos... %d/%d", s.processed(), total)
+	if len(details) > 0 {
+		line += " (" + strings.Join(details, ", ") + ")"
+	}
+	p.Printer.Print(firstChar, line)
 }

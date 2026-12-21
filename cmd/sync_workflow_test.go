@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-github/v57/github"
 	"github.com/mtibben/orgit/syncprinter"
@@ -93,7 +97,7 @@ func TestSyncWorkspace(t *testing.T) {
 	checkAbsent(t, archived.RepoName.LocalPathAbsolute())
 	checkAbsent(t, absent.RepoName.LocalPathAbsolute())
 	checkAbsent(t, ignored.RepoName.LocalPathAbsolute())
-	for _, want := range []string{"Listing repositories from git.example.org/team", "cloned " + dir, "1 archived", "done"} {
+	for _, want := range []string{"Listing repositories from git.example.org/team", "cloned " + dir, "Sync complete: 2 repositories\n  1 cloned\n  1 archived\n"} {
 		if !strings.Contains(output.String(), want) {
 			t.Errorf("missing %q in %q", want, output.String())
 		}
@@ -111,6 +115,209 @@ func TestSyncWorkspace(t *testing.T) {
 	checkFile(t, filepath.Join(dir, "tracked"), "updated")
 }
 
+func TestSyncSummaryWithDisabledOperations(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		clone, update bool
+		want          string
+	}{
+		{"no clone", false, true, "  1 updated\n  1 skipped\n"},
+		{"no update", true, false, "  1 cloned\n  1 skipped\n"},
+		{"both disabled", false, false, "  2 skipped\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gitWorkspace(t)
+			existing, missing := remoteRepo("existing"), remoteRepo("missing")
+			useWorkspaceProvider(t, existing, missing)
+			localRemote(t, existing.CloneUrl)
+			localRemote(t, missing.CloneUrl)
+			if err := getProject(t, mustParseGitRepo(existing.CloneUrl), false); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			logger := NewProgressLogger("info")
+			logger.Printer = syncprinter.NewPrinter(&out)
+			if err := doSync(context.Background(), "git.example.org/team", tc.clone, tc.update, false, false, logger); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasSuffix(out.String(), "Sync complete: 2 repositories\n"+tc.want) {
+				t.Errorf("unexpected summary: %q", out.String())
+			}
+			if strings.Contains(out.String(), "Syncing repos... 0/0") {
+				t.Errorf("empty progress fraction: %q", out.String())
+			}
+		})
+	}
+}
+
+func TestSyncSummaryWithoutWork(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		listErr error
+		want    string
+	}{
+		{"empty", nil, "Sync complete: 0 repositories\n"},
+		{"listing failed", errors.New("listing failed"), "Sync incomplete: 0 repositories\n"},
+		{"cancelled", context.Canceled, "Sync cancelled: 0 repositories\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+			provider := useWorkspaceProvider(t)
+			provider.listErr = tc.listErr
+			var out bytes.Buffer
+			logger := NewProgressLogger("info")
+			logger.Printer = syncprinter.NewPrinter(&out)
+			err := doSync(context.Background(), "git.example.org/team", true, true, true, true, logger)
+			if !errors.Is(err, tc.listErr) || !strings.HasSuffix(out.String(), tc.want) {
+				t.Errorf("unexpected result: %v, output %q", err, out.String())
+			}
+		})
+	}
+}
+
+func TestCancelledWorkerIsUnfinished(t *testing.T) {
+	t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	logger := NewProgressLogger("info")
+	logger.Printer = syncprinter.NewPrinter(&out)
+	workers := NewSyncReposWorkerPool(ctx, true, true, true, logger)
+	cancel()
+	workers.submit(remoteRepo("pending"))
+	if err := workers.Wait(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	logger.EndProgressLine("cancelled")
+	if !strings.HasSuffix(out.String(), "Sync cancelled: 1 repository\n  1 unfinished\n") {
+		t.Errorf("unexpected cancellation summary: %q", out.String())
+	}
+}
+
+func TestSyncAbsentArchiveNeverCountsAsWork(t *testing.T) {
+	for _, tidy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tidy=%t", tidy), func(t *testing.T) {
+			t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+			absent := remoteRepo("absent")
+			absent.IsArchived = true
+			useWorkspaceProvider(t, absent)
+			var out bytes.Buffer
+			logger := NewProgressLogger("info")
+			logger.Printer = syncprinter.NewPrinter(&out)
+			if err := doSync(context.Background(), "git.example.org/team", true, true, true, tidy, logger); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out.String(), "Syncing repos...") || !strings.HasSuffix(out.String(), "Sync complete: 0 repositories\n") {
+				t.Errorf("absent archive appeared in progress: %q", out.String())
+			}
+		})
+	}
+}
+
+func TestCancelledSyncExcludesAbsentArchive(t *testing.T) {
+	t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	logger := NewProgressLogger("info")
+	logger.Printer = syncprinter.NewPrinter(&out)
+	workers := NewSyncReposWorkerPool(ctx, true, true, true, logger)
+	absent := remoteRepo("absent")
+	absent.IsArchived = true
+	cancel()
+	workers.submit(absent)
+	if err := workers.Wait(); err != nil {
+		t.Errorf("unexpected work for absent archive: %v", err)
+	}
+	logger.EndProgressLine("cancelled")
+	if got := out.String(); got != "Sync cancelled: 0 repositories\n" {
+		t.Errorf("unexpected cancellation summary: %q", got)
+	}
+}
+
+func TestCancelledTidyCountsWorkBeyondPoolLimit(t *testing.T) {
+	w := gitWorkspace(t)
+	const count = SyncWorkerPoolSize + 3
+	provider := useWorkspaceProvider(t)
+	for i := range count {
+		provider.repos = append(provider.repos, remoteRepo(fmt.Sprintf("project-%d", i)))
+	}
+	absent := remoteRepo("absent")
+	absent.IsArchived = true
+	provider.repos = append(provider.repos, absent, remoteRepo("ignored"))
+	writeFile(t, filepath.Join(w, ".orgitignore"), "git.example.org/team/ignored\n")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	logger := NewProgressLogger("info")
+	logger.Printer = syncprinter.NewPrinter(&out)
+	// Hold each worker before it starts Git. Cancel when the pool fills,
+	// leaving more repositories in the plan than can have been submitted.
+	var started atomic.Int32
+	logger.WriterFor = func(string) io.Writer {
+		if started.Add(1) == SyncWorkerPoolSize {
+			cancel()
+		}
+		<-ctx.Done()
+		return io.Discard
+	}
+	err := doSync(ctx, "git.example.org/team", true, true, true, true, logger)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	want := fmt.Sprintf("Sync cancelled: %d repositories\n  %d unfinished\n", count, count)
+	if !strings.HasSuffix(out.String(), want) {
+		t.Errorf("expected %q, got %q", want, out.String())
+	}
+}
+
+func TestTidyCountsArchiveAfterRename(t *testing.T) {
+	w := gitWorkspace(t)
+	current := remoteRepo("current")
+	current.IsArchived = true
+	provider := useWorkspaceProvider(t, current)
+	provider.renamed = map[string]RemoteRepo{"team/old": current}
+	old := remoteRepo("old").RepoName.LocalPathAbsolute()
+	git(t, w, "init", old)
+	writeFile(t, filepath.Join(old, "notes"), "keep")
+	var out bytes.Buffer
+	logger := NewProgressLogger("info")
+	logger.Printer = syncprinter.NewPrinter(&out)
+	if err := doSync(context.Background(), "git.example.org/team", true, true, true, true, logger); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, filepath.Join(w, ".archive", current.RepoName.String(), "notes"), "keep")
+	if !strings.HasSuffix(out.String(), "Sync complete: 1 repository\n  1 archived\n") {
+		t.Errorf("unexpected summary after rename: %q", out.String())
+	}
+}
+
+func TestSyncSummarySkipsEmptyRepository(t *testing.T) {
+	w := gitWorkspace(t)
+	repo := remoteRepo("empty")
+	useWorkspaceProvider(t, repo)
+	remote := t.TempDir()
+	git(t, remote, "init", "--bare")
+	git(t, w, "config", "--global", "url."+remote+".insteadOf", repo.CloneUrl)
+	url := mustParseGitRepo(repo.CloneUrl)
+	if err := getProject(t, url, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := getProject(t, url, true); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	logger := NewProgressLogger("info")
+	logger.Printer = syncprinter.NewPrinter(&out)
+	if err := doSync(context.Background(), "git.example.org/team", true, true, false, false, logger); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(out.String(), "Sync complete: 1 repository\n  1 skipped\n") {
+		t.Errorf("unexpected summary: %q", out.String())
+	}
+}
+
 func TestSyncArchiveConflictPreservesBothCopies(t *testing.T) {
 	workspace := gitWorkspace(t)
 	repo := remoteRepo("old")
@@ -120,9 +327,15 @@ func TestSyncArchiveConflictPreservesBothCopies(t *testing.T) {
 	destination := filepath.Join(workspace, ".archive", repo.RepoName.String(), "notes")
 	writeFile(t, source, "local")
 	writeFile(t, destination, "previous archive")
-	err := doSync(context.Background(), "git.example.org/team", false, false, true, false, NewProgressLogger("quiet"))
+	var out bytes.Buffer
+	logger := NewProgressLogger("info")
+	logger.Printer = syncprinter.NewPrinter(&out)
+	err := doSync(context.Background(), "git.example.org/team", false, false, true, false, logger)
 	if err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("expected archive conflict, got %v", err)
+	}
+	if !strings.HasSuffix(out.String(), "Sync incomplete: 1 repository\n  1 failed\n") {
+		t.Errorf("unexpected archive failure summary: %q", out.String())
 	}
 	checkFile(t, source, "local")
 	checkFile(t, destination, "previous archive")
@@ -382,7 +595,7 @@ func TestSyncReportsFailedJobsAndFinishesOtherWork(t *testing.T) {
 	if err == nil {
 		t.Fatal("sync succeeded despite a locked index and failed clone")
 	}
-	for _, want := range []string{"index.lock", "error cloning", "2 errors", "incomplete"} {
+	for _, want := range []string{"index.lock", "error cloning", "Sync incomplete: 3 repositories\n  1 archived\n  2 failed\n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in %q", want, out.String())
 		}

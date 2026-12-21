@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -43,7 +44,9 @@ func init() {
 				return doSync(ctx, orgUrlArg, !noCloneFlag, !noUpdateFlag, !noArchiveFlag, tidyFlag, logger)
 			})
 			if errors.Is(err, context.Canceled) {
-				cmd.PrintErrln("Sync cancelled.")
+				if !logger.LogInfo {
+					cmd.PrintErrln("Sync cancelled.")
+				}
 				os.Exit(130)
 			}
 			if err != nil {
@@ -142,34 +145,37 @@ func doSync(ctx context.Context, orgUrlStr string, clone, update, archive, tidy 
 			err = applyMoves(ctx, plan.renames, logger)
 		}
 		if err == nil {
+			// A rename can bring an archived checkout into place. Count the
+			// full batch now, before enqueue can block on a busy worker pool.
+			pending = slices.DeleteFunc(pending, absentArchive)
+			logger.AddTotalToProgress(len(pending))
 			for _, repo := range pending {
 				if ctx.Err() != nil {
 					break
 				}
-				workers.submit(repo)
+				workers.enqueue(repo)
 			}
 		}
 	}
 
 	logger.SetActivity("Waiting for repository operations")
-	workErr := workers.Wait()
-	if ctx.Err() != nil {
-		logger.EndProgressLine("cancelled")
-		return ctx.Err()
-	}
-	if err := errors.Join(listErr, err, workErr); err != nil {
-		logger.EndProgressLine("incomplete")
-		return err
-	}
-	if len(plan.trash) > 0 {
+	err = errors.Join(listErr, err, workers.Wait())
+	if err == nil && ctx.Err() == nil && len(plan.trash) > 0 {
 		logger.SetActivity("Tidying the workspace")
-		if err := applyMoves(ctx, plan.trash, logger); err != nil {
-			logger.EndProgressLine("incomplete")
-			return err
-		}
+		err = applyMoves(ctx, plan.trash, logger)
 	}
-	logger.EndProgressLine("done")
-	return nil
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		logger.EndProgressLine("cancelled")
+	case err != nil:
+		logger.EndProgressLine("incomplete")
+	default:
+		logger.EndProgressLine("complete")
+	}
+	return err
 }
 
 type syncReposWorkerPool struct {
@@ -195,8 +201,20 @@ func NewSyncReposWorkerPool(ctx context.Context, clone, update, archive bool, pr
 	}
 }
 
+func absentArchive(r RemoteRepo) bool {
+	return r.IsArchived && !dirExists(getLocalDir(mustParseGitRepo(r.CloneUrl)))
+}
+
+// Streaming sync discovers and counts one repository at a time.
 func (p *syncReposWorkerPool) submit(r RemoteRepo) {
+	if absentArchive(r) {
+		return
+	}
 	p.progressWriter.AddTotalToProgress(1)
+	p.enqueue(r)
+}
+
+func (p *syncReposWorkerPool) enqueue(r RemoteRepo) {
 	p.workerPool.Go(func(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -205,7 +223,7 @@ func (p *syncReposWorkerPool) submit(r RemoteRepo) {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			p.progressWriter.Info(err.Error())
+			p.progressWriter.EventSyncedRepoError(err)
 			return fmt.Errorf("error doing work: %w", err)
 		}
 		return nil
@@ -229,34 +247,21 @@ func (p *syncReposWorkerPool) Wait() error {
 
 func (p *syncReposWorkerPool) canIgnore(r RemoteRepo) bool {
 	cleanRepoName := MustParseRepoName(r.CloneUrl)
-	if p.ignore.dirs.MatchesPath(cleanRepoName.String()) {
-		p.progressWriter.EventIgnoredRepo(cleanRepoName.String())
-		return true
-	}
-
-	return false
+	return p.ignore.dirs.MatchesPath(cleanRepoName.String())
 }
 
 func (p *syncReposWorkerPool) doWork(ctx context.Context, r RemoteRepo) error {
 	gitUrl, _ := url.Parse(r.CloneUrl)
 	localDir := getLocalDir(gitUrl)
-	localDirExists := dirExists(localDir)
-
 	if r.IsArchived {
-		if localDirExists {
-			if p.archiveRepos {
-				err := p.archive(localDir)
-				if err != nil {
-					return fmt.Errorf("couldn't archive '%s': %w", localDir, err)
-				}
-				p.progressWriter.EventArchivedRepo(localDir)
-			} else {
-				p.progressWriter.EventSkippedRepo(localDir)
-			}
-		} else {
-			// no action required, remove this repo from total
-			p.progressWriter.EventIgnoredArchivedRepo(localDir)
+		if !p.archiveRepos {
+			p.progressWriter.EventSkippedRepo(localDir)
+			return nil
 		}
+		if err := p.archive(localDir); err != nil {
+			return fmt.Errorf("couldn't archive '%s': %w", localDir, err)
+		}
+		p.progressWriter.EventArchivedRepo(localDir)
 		return nil
 	}
 
@@ -267,11 +272,14 @@ func (p *syncReposWorkerPool) doWork(ctx context.Context, r RemoteRepo) error {
 		CmdEchoFunc:  p.progressWriter.EventExecCmd,
 		WorkingDir:   localDir,
 	}
-	if localDirExists {
+	if dirExists(localDir) {
 		if p.updateRepos {
 			err := c.doUpdate(gitUrl, r.DefaultBranch)
+			if errors.Is(err, errNoCommits) {
+				p.progressWriter.EventSkippedRepo(localDir)
+				return nil
+			}
 			if err != nil {
-				p.progressWriter.EventSyncedRepoError(localDir)
 				return fmt.Errorf("error updating: %w", err)
 			}
 			p.progressWriter.EventUpdatedRepo(localDir)
@@ -282,7 +290,6 @@ func (p *syncReposWorkerPool) doWork(ctx context.Context, r RemoteRepo) error {
 		if p.cloneRepos {
 			err := c.doClone(gitUrl.String(), "")
 			if err != nil {
-				p.progressWriter.EventSyncedRepoError(localDir)
 				return fmt.Errorf("error cloning: %w", err)
 			}
 			p.progressWriter.EventClonedRepo(localDir)

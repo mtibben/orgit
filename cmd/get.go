@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -203,6 +204,9 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 		}
 		fmt.Fprintf(os.Stderr, "In '%s'\n", c.WorkingDir)
 		if err := c.doUpdate(gitUrl, branchOrCommit); err != nil {
+			if errors.Is(err, errNoCommits) {
+				return nil
+			}
 			return err
 		}
 	} else if err := c.doClone(gitUrl.String(), branchOrCommit); err != nil {
@@ -330,7 +334,7 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 	}
 
 	if c.hasNoCommits() {
-		return nil // nothing we can do on a repo without commits
+		return errNoCommits
 	}
 
 	if branchOrCommit == "" {
