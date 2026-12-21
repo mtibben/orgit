@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net/url"
 	"os"
@@ -93,6 +94,78 @@ func getProject(t *testing.T, repo *url.URL, update bool) error {
 	return c.doGet(repo, "", update)
 }
 
+func TestDefaultBranchDiscovery(t *testing.T) {
+	gitWorkspace(t)
+	repo := mustParseGitRepo("https://git.example.org/team/project.git")
+	remote := localRemote(t, repo.String())
+	git(t, remote, "branch", "-m", "release/stable")
+	if err := newRootCommand([]string{"get", repo.String()}).Execute(); exitCode(err) != 0 {
+		t.Fatal(err)
+	}
+	dir := getLocalDir(repo)
+	// Trace only orgit's Git commands, keeping the fixture checks independent.
+	c := getCmdContext{workingDir: dir, shellCommand: func(command string) *exec.Cmd {
+		cmd := newShellCmd(command)
+		cmd.Env = append(os.Environ(), "GIT_TRACE=1")
+		return cmd
+	}}
+
+	// A checkout without origin/HEAD needs to repair the local symbolic ref.
+	git(t, dir, "remote", "set-head", "origin", "--delete")
+	if branch, err := c.getDefaultBranchName(); err != nil || branch != "release/stable" {
+		t.Errorf("recover missing origin/HEAD: got %q, %v", branch, err)
+	}
+	if got := git(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD"); got != "refs/remotes/origin/release/stable" {
+		t.Fatalf("unexpected origin/HEAD: %q", got)
+	}
+
+	// The cached branch remains usable offline. Without it, fail closed.
+	git(t, dir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing"))
+	if branch, err := c.getDefaultBranchName(); err != nil || branch != "release/stable" {
+		t.Fatalf("cached origin/HEAD: got %q, %v", branch, err)
+	}
+	git(t, dir, "remote", "set-head", "origin", "--delete")
+	branch, err := c.getDefaultBranchName()
+	if err == nil || branch != "" || !strings.Contains(err.Error(), "symbolic-ref") || !strings.Contains(err.Error(), dir) {
+		t.Fatalf("missing origin/HEAD and unavailable remote: got %q, %v", branch, err)
+	}
+}
+
+func TestGetUpdateWithGitTrace(t *testing.T) {
+	gitWorkspace(t)
+	repo := mustParseGitRepo("https://git.example.org/team/project.git")
+	localRemote(t, repo.String())
+	if err := getProject(t, repo, false); err != nil {
+		t.Fatal(err)
+	}
+	dir := getLocalDir(repo)
+	git(t, dir, "checkout", "-b", "topic")
+	git(t, dir, "remote", "set-head", "origin", "--delete")
+	writeFile(t, filepath.Join(dir, "tracked"), "local edit")
+
+	t.Setenv("GIT_TRACE", "1")
+	if err := getProject(t, repo, true); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_TRACE", "0")
+	if branch := git(t, dir, "branch", "--show-current"); branch != "trunk" {
+		t.Fatalf("checked out %q, want trunk", branch)
+	}
+	if got := git(t, dir, "show", "stash:tracked"); got != "local edit" {
+		t.Fatalf("stashed tracked file = %q", got)
+	}
+}
+
+func TestDefaultBranchEmptyRepository(t *testing.T) {
+	dir := gitWorkspace(t)
+	git(t, dir, "init", "-b", "trunk")
+	t.Setenv("GIT_TRACE", "1")
+	c := getCmdContext{workingDir: dir, shellCommand: newShellCmd}
+	if _, err := c.getDefaultBranchName(); !errors.Is(err, errNoCommits) {
+		t.Fatalf("expected no commits, got %v", err)
+	}
+}
+
 func TestGetUpdatePreservesLocalChanges(t *testing.T) {
 	gitWorkspace(t)
 	repo := mustParseGitRepo("https://git.example.org/team/project.git")
@@ -155,6 +228,7 @@ func TestGetRefusesUnsafeUpdates(t *testing.T) {
 	if err := os.Remove(lock); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("GIT_TRACE", "1")
 	if err := getProject(t, repo, true); err == nil || !strings.Contains(err.Error(), "HEAD is detached") {
 		t.Fatalf("expected detached HEAD error, got %v", err)
 	}

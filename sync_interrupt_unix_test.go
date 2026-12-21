@@ -31,17 +31,18 @@ func TestSyncInterruptDuringDiscovery(t *testing.T) {
 	if mode := os.Getenv("ORGIT_TEST_INTERRUPT"); mode != "" {
 		provider := useWorkspaceProvider(t)
 		knownGitProviders = []repoProvider{stalledProvider{provider}}
-		args := []string{"sync", "git.example.org/team"}
-		if mode == "json" {
-			args = append(args, "--json")
+		os.Args = []string{"orgit", "sync", "git.example.org/team"}
+		switch mode {
+		case "json":
+			os.Args = append(os.Args, "--json")
+		case "quiet":
+			os.Args = append(os.Args, "--log-level", "quiet")
 		}
-		if err := newRootCommand(args).Execute(); err != nil {
-			t.Fatal(err)
-		}
+		main()
 		t.Fatal("interrupted sync returned success")
 	}
 
-	for _, mode := range []string{"text", "json"} {
+	for _, mode := range []string{"text", "quiet", "json"} {
 		t.Run(mode, func(t *testing.T) { interruptSync(t, mode) })
 	}
 }
@@ -79,6 +80,15 @@ func interruptSync(t *testing.T, mode string) {
 		got := decodeOutput(t, output)
 		if got.Status != "cancelled" || got.Summary["total"] != 0 || len(got.Errors) != 1 || got.Errors[0].Code != "cancelled" || stderr.Len() > 0 {
 			t.Fatalf("unexpected interrupted output: %s, stderr %q", output, stderr.String())
+		}
+		return
+	}
+	if len(output) != 0 || strings.Contains(stderr.String(), "context canceled") || strings.Contains(stderr.String(), "Usage:") {
+		t.Fatalf("unexpected interrupt output: %q, stderr %q", output, stderr.String())
+	}
+	if mode == "quiet" {
+		if got := stderr.String(); got != "Sync cancelled.\n" {
+			t.Fatalf("quiet cancellation: %q", got)
 		}
 		return
 	}
