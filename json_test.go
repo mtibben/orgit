@@ -167,12 +167,13 @@ func TestJSONGetRejectsCredentials(t *testing.T) {
 	}
 }
 
-func TestJSONGetLiteralRef(t *testing.T) {
+func TestGetLiteralRef(t *testing.T) {
 	gitWorkspace(t)
 	const name = "github.com/example/project"
 	remote := localRemote(t, "https://"+name+".git")
 	const ref = "progress-50%"
 	git(t, remote, "branch", ref)
+	git(t, remote, "branch", "topic/build")
 	commit := git(t, remote, "rev-parse", "HEAD")
 	git(t, remote, "commit", "--allow-empty", "-m", "advance")
 	got := runJSON(t, false, "get", "--json", name+"@"+ref)
@@ -185,6 +186,16 @@ func TestJSONGetLiteralRef(t *testing.T) {
 	got = runJSON(t, false, "get", "--json", "--update", "https://"+name+".git@"+another)
 	if row := got.Repositories[0]; row["requested_ref"] != another || row["resolved_ref"] != another || row["commit"] != git(t, remote, "rev-parse", "HEAD") {
 		t.Fatalf("unexpected update: %+v", got)
+	}
+
+	// Text mode must check out the same branch even when the prefix exists.
+	workspace := t.TempDir()
+	t.Setenv("ORGIT_WORKSPACE", workspace)
+	if err := newRootCommand([]string{"get", name + "@" + another}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if branch := git(t, filepath.Join(workspace, name), "branch", "--show-current"); branch != another {
+		t.Errorf("text checkout = %q, want %q", branch, another)
 	}
 }
 
