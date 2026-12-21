@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -67,61 +68,6 @@ func safeJSONLocation(location string, hasRef bool) bool {
 	return location != "" && (!hasRef || strings.Contains(hostPath, "/"))
 }
 
-func newShellCmd(shCmd string) *exec.Cmd {
-	return exec.Command("sh", "-c", shCmd)
-}
-
-func (c *getCmdContext) doExec(shCmd string) (string, error) {
-	cmd := c.shellCommand(shCmd)
-	cmd.Dir = c.workingDir
-	// Keep Git trace lines and warnings out of refs and configuration values.
-	out, err := cmd.Output()
-	if err != nil {
-		err = fmt.Errorf("error executing '%s' in directory '%s': %w", shCmd, c.workingDir, err)
-	}
-	return strings.TrimSpace(string(out)), err
-}
-
-func (c *getCmdContext) echoEvalf(shCmd string, a ...any) error {
-	return c.echoEval(fmt.Sprintf(shCmd, a...))
-}
-
-// Keep the end of Git's diagnostics when normal sync output is suppressed.
-// A failed clone may have written many progress messages before the error.
-type gitErrorOutput []byte
-
-func (out *gitErrorOutput) Write(data []byte) (int, error) {
-	const limit = 4096
-	n := len(data)
-	if n >= limit {
-		*out = append((*out)[:0], data[n-limit:]...)
-	} else {
-		drop := max(0, len(*out)+n-limit)
-		*out = append((*out)[drop:], data...)
-	}
-	return n, nil
-}
-
-func (c *getCmdContext) echoEval(shCmd string) error {
-	c.cmdEchoFunc(shCmd, c.workingDir)
-	cmd := c.shellCommand(shCmd)
-	cmd.Dir = c.workingDir
-	cmd.Stdout = c.stdout
-	cmd.Stderr = c.stderr
-	var diagnostics gitErrorOutput
-	if c.stderr == io.Discard {
-		cmd.Stderr = &diagnostics
-	}
-	err := cmd.Run()
-	if err != nil {
-		if message := strings.TrimSpace(string(diagnostics)); message != "" {
-			err = fmt.Errorf("%w: %s", err, message)
-		}
-		return fmt.Errorf("error executing '%s' in directory '%s': %w", shCmd, c.workingDir, err)
-	}
-	return nil
-}
-
 func newGetCommand() *cobra.Command {
 	var update, jsonOutput bool
 
@@ -140,7 +86,7 @@ Arguments:
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if jsonOutput {
-				return getJSON(cmd.OutOrStdout(), args, update)
+				return getJSON(cmd.Context(), cmd.OutOrStdout(), args, update)
 			}
 			// Argument errors still get Cobra's usage. Report runtime failures once.
 			cmd.SilenceErrors, cmd.SilenceUsage = true, true
@@ -154,11 +100,11 @@ Arguments:
 				dir := getLocalDir(gitUrl)
 
 				getCmdContext := &getCmdContext{
-					shellCommand: newShellCmd,
-					stdout:       os.Stdout,
-					stderr:       os.Stderr,
-					cmdEchoFunc:  func(cmd, dir string) { color.Cyan(" + %s", cmd) },
-					workingDir:   dir,
+					gitCommand:  newGitCommand,
+					stdout:      os.Stdout,
+					stderr:      os.Stderr,
+					cmdEchoFunc: func(args []string, dir string) { color.Cyan(" + %s", gitCommandLine(args)) },
+					workingDir:  dir,
 				}
 				err = getCmdContext.doGet(gitUrl, branchOrCommit, update)
 				if err != nil {
@@ -176,7 +122,7 @@ Arguments:
 	return cmdGet
 }
 
-func getJSON(out io.Writer, args []string, update bool) error {
+func getJSON(ctx context.Context, out io.Writer, args []string, update bool) error {
 	report := newJSONReport()
 	for i, arg := range args {
 		repo, ref, err := parseGetArg(arg, true)
@@ -187,16 +133,13 @@ func getJSON(out io.Writer, args []string, update bool) error {
 		dir := getLocalDir(repo)
 		result := jsonRepository{Path: workspaceRelative(dir), jsonCheckout: &jsonCheckout{RequestedRef: ref}}
 		c := getCmdContext{
-			shellCommand: func(command string) *exec.Cmd {
-				cmd := newShellCmd(command)
-				cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-				return cmd
+			gitCommand: func(args ...string) *exec.Cmd {
+				return nonInteractiveGitCommand(ctx, args...)
 			},
-			workingDir:  dir,
-			stdout:      io.Discard,
-			stderr:      io.Discard,
-			cmdEchoFunc: func(string, string) {},
-			result:      &result,
+			workingDir: dir,
+			stdout:     io.Discard,
+			stderr:     io.Discard,
+			result:     &result,
 		}
 		if err := c.doGet(repo, ref, update); err != nil {
 			report.fail("get_failed", result.Path, "Could not get repository")
@@ -215,7 +158,7 @@ func (c *getCmdContext) recordCheckout() {
 	}
 	// A single local lookup covers default branches and detached HEAD.
 	// An empty repository has no revision to report.
-	head, err := c.refOutput("git rev-parse HEAD --symbolic-full-name HEAD")
+	head, err := c.refOutput("rev-parse", "HEAD", "--symbolic-full-name", "HEAD")
 	if err != nil {
 		return
 	}
@@ -230,12 +173,12 @@ func (c *getCmdContext) recordCheckout() {
 }
 
 type getCmdContext struct {
-	shellCommand func(string) *exec.Cmd
-	workingDir   string
-	stdout       io.Writer
-	stderr       io.Writer
-	cmdEchoFunc  func(cmd, dir string)
-	result       *jsonRepository
+	gitCommand  func(...string) *exec.Cmd
+	workingDir  string
+	stdout      io.Writer
+	stderr      io.Writer
+	cmdEchoFunc func(args []string, dir string)
+	result      *jsonRepository
 }
 
 func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update bool) error {
@@ -289,42 +232,37 @@ func (c *getCmdContext) doGet(gitUrl *url.URL, branchOrCommit string, update boo
 	// Only the requested revision determines which submodules to initialize
 	// and which commits they should use.
 	if branchOrCommit != "" {
-		return c.echoEval("git submodule update --init --recursive")
+		return c.runGit("submodule", "update", "--init", "--recursive")
 	}
 	return nil
 }
 
 var errNoCommits = fmt.Errorf("no commits")
 
-func gitExitedWith(err error, code int) bool {
-	var exitErr *exec.ExitError
-	return errors.As(err, &exitErr) && exitErr.ExitCode() == code
-}
-
 // An unborn branch has a symbolic HEAD but no corresponding local branch ref.
 // Never infer this from a failed Git command's human-readable diagnostics.
 func (c *getCmdContext) hasUnbornBranch() bool {
-	ref, err := c.doExec("git symbolic-ref --quiet HEAD")
+	ref, err := c.gitOutput("symbolic-ref", "--quiet", "HEAD")
 	if err != nil || !strings.HasPrefix(ref, "refs/heads/") {
 		return false
 	}
-	_, err = c.doExec("git show-ref --verify --quiet " + shellArg(ref))
+	_, err = c.gitOutput("show-ref", "--verify", "--quiet", ref)
 	return gitExitedWith(err, 1)
 }
 
 func (c *getCmdContext) getDefaultBranchName() (string, error) {
-	const readHead = "git symbolic-ref refs/remotes/origin/HEAD"
-	head, err := c.doExec(readHead)
+	const originHead = "refs/remotes/origin/HEAD"
+	head, err := c.gitOutput("symbolic-ref", originHead)
 	if err != nil {
 		if c.hasUnbornBranch() {
 			return "", errNoCommits
 		}
 		// Git's set-head message varies by version and locale. Read the
 		// symbolic ref again after Git repairs it.
-		if _, repairErr := c.doExec("git remote set-head origin --auto"); repairErr != nil {
+		if _, repairErr := c.gitOutput("remote", "set-head", "origin", "--auto"); repairErr != nil {
 			return "", err
 		}
-		head, err = c.doExec(readHead)
+		head, err = c.gitOutput("symbolic-ref", originHead)
 		if err != nil {
 			return "", err
 		}
@@ -333,7 +271,7 @@ func (c *getCmdContext) getDefaultBranchName() (string, error) {
 }
 
 func (c *getCmdContext) isDetachedHead() (bool, error) {
-	head, err := c.doExec("git rev-parse --verify --quiet --symbolic-full-name HEAD")
+	head, err := c.gitOutput("rev-parse", "--verify", "--quiet", "--symbolic-full-name", "HEAD")
 	if err != nil {
 		return false, err
 	}
@@ -347,12 +285,12 @@ func (c *getCmdContext) isDetachedHead() (bool, error) {
 }
 
 func (c *getCmdContext) fixRemoteConfig(gitUrl *url.URL) error {
-	remoteOriginUrl, err := c.doExec(`git config --get remote.origin.url`)
+	remoteOriginUrl, err := c.gitOutput("config", "--get", "remote.origin.url")
 	if err != nil {
 		return fmt.Errorf("error getting remote origin url: %w", err)
 	}
 	if remoteOriginUrl != gitUrl.String() {
-		err := c.echoEvalf(`git remote set-url origin %s`, shellArg(gitUrl.String()))
+		err := c.runGit("remote", "set-url", "origin", gitUrl.String())
 		if err != nil {
 			return fmt.Errorf("error setting remote origin url: %w", err)
 		}
@@ -362,7 +300,7 @@ func (c *getCmdContext) fixRemoteConfig(gitUrl *url.URL) error {
 }
 
 func (c *getCmdContext) stash() error {
-	err := c.echoEval(`git stash push --include-untracked --message "orgit"`)
+	err := c.runGit("stash", "push", "--include-untracked", "--message", "orgit")
 	if err != nil {
 		return fmt.Errorf("error stashing uncommitted changes: %w", err)
 	}
@@ -370,17 +308,12 @@ func (c *getCmdContext) stash() error {
 	return nil
 }
 
-// Pass paths and refs as single arguments through sh, including literal quotes.
-func shellArg(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
-}
-
 func (c *getCmdContext) checkout(ref string) error {
 	if strings.HasPrefix(ref, "-") {
 		return fmt.Errorf("invalid checkout ref %q", ref)
 	}
 	// A missing ref must not be interpreted as a path to restore.
-	return c.echoEvalf(`git checkout %s --`, shellArg(ref))
+	return c.runGit("checkout", ref, "--")
 }
 
 func (c *getCmdContext) checkUpdateLock() error {
@@ -404,7 +337,7 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 		return fmt.Errorf("error fixing remote config: %w", err)
 	}
 
-	err = c.echoEvalf(`git fetch origin`)
+	err = c.runGit("fetch", "origin")
 	if err != nil {
 		return fmt.Errorf("error fetching origin: %w", err)
 	}
@@ -445,7 +378,7 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 		return fmt.Errorf("error checking HEAD after checkout: %w", err)
 	}
 	if !isDetachedHead {
-		err = c.echoEvalf(`git merge --ff-only @{u}`)
+		err = c.runGit("merge", "--ff-only", "@{u}")
 		if err != nil {
 			return fmt.Errorf("error fast-forwarding branch '%s': %w", branchOrCommit, err)
 		}
@@ -453,10 +386,12 @@ func (c *getCmdContext) doUpdate(gitUrl *url.URL, branchOrCommit string) error {
 	return nil
 }
 
-func (c *getCmdContext) cloneRepo(gitUrl, options string) error {
+func (c *getCmdContext) cloneRepo(gitUrl string, options ...string) error {
 	clone := *c
 	clone.workingDir = ""
-	if err := clone.echoEvalf("git clone %s -- %s %s", options, shellArg(gitUrl), shellArg(c.workingDir)); err != nil {
+	args := append([]string{"clone"}, options...)
+	args = append(args, "--", gitUrl, c.workingDir)
+	if err := clone.runGit(args...); err != nil {
 		return fmt.Errorf("error cloning '%s' into '%s': %w", gitUrl, c.workingDir, err)
 	}
 	return nil

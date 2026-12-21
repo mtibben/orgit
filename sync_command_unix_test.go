@@ -23,7 +23,7 @@ func TestCancelSyncCommandStopsHelpers(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			cmd := syncShellCommand(ctx, `sh -c 'sh -c "$ORGIT_TEST_HELPER" & wait'`)
+			cmd := syncGitCommand(ctx, "-c", `alias.hold=!sh -c "$ORGIT_TEST_HELPER" & wait`, "hold")
 			cmd.Env = append(cmd.Env, "ORGIT_TEST_HELPER="+test.trap+"\necho ready >&3\nexec sleep 60")
 
 			// A private descriptor stays open for the lifetime of the helper,
@@ -75,7 +75,7 @@ func TestCancelSyncCommandStopsHelpers(t *testing.T) {
 func TestSyncCommandHasNoControllingTerminal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	cmd := syncShellCommand(ctx, `sh -c 'if (exec </dev/tty) 2>/dev/null; then exit 1; fi'`)
+	cmd := syncGitCommand(ctx, "-c", `alias.checktty=!if (exec </dev/tty) 2>/dev/null; then exit 1; fi`, "checktty")
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("sync command could open the terminal: %v", err)
 	}
@@ -90,13 +90,16 @@ func TestSyncReportsGitCredentialError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	c := getCmdContext{
-		workingDir:   t.TempDir(),
-		shellCommand: func(command string) *exec.Cmd { return syncShellCommand(ctx, command) },
-		cmdEchoFunc:  func(string, string) {},
-		stdout:       io.Discard,
-		stderr:       io.Discard,
+		workingDir: t.TempDir(),
+		gitCommand: func(args ...string) *exec.Cmd {
+			cmd := syncGitCommand(ctx, args...)
+			cmd.Stdin = strings.NewReader("protocol=https\nhost=example.invalid\n\n")
+			return cmd
+		},
+		stdout: io.Discard,
+		stderr: io.Discard,
 	}
-	err := c.echoEval(`sh -c 'printf "protocol=https\nhost=example.invalid\n\n" | git -c credential.helper= credential fill'`)
+	err := c.runGit("-c", "credential.helper=", "credential", "fill")
 	if err == nil || !strings.Contains(err.Error(), "terminal prompts disabled") {
 		t.Fatalf("expected Git's credential error, got %v", err)
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/url"
@@ -84,11 +85,10 @@ func localRemote(t *testing.T, cloneURL string) string {
 
 func testGetContext(dir string) getCmdContext {
 	return getCmdContext{
-		workingDir:   dir,
-		shellCommand: newShellCmd,
-		cmdEchoFunc:  func(string, string) {},
-		stdout:       io.Discard,
-		stderr:       io.Discard,
+		workingDir: dir,
+		gitCommand: newGitCommand,
+		stdout:     io.Discard,
+		stderr:     io.Discard,
 	}
 }
 
@@ -108,8 +108,8 @@ func TestDefaultBranchDiscovery(t *testing.T) {
 	}
 	dir := getLocalDir(repo)
 	// Trace only orgit's Git commands, keeping the fixture checks independent.
-	c := getCmdContext{workingDir: dir, shellCommand: func(command string) *exec.Cmd {
-		cmd := newShellCmd(command)
+	c := getCmdContext{workingDir: dir, gitCommand: func(args ...string) *exec.Cmd {
+		cmd := newGitCommand(args...)
 		cmd.Env = append(os.Environ(), "GIT_TRACE=1")
 		return cmd
 	}}
@@ -164,7 +164,7 @@ func TestDefaultBranchEmptyRepository(t *testing.T) {
 	dir := gitWorkspace(t)
 	git(t, dir, "init", "-b", "trunk")
 	t.Setenv("GIT_TRACE", "1")
-	c := getCmdContext{workingDir: dir, shellCommand: newShellCmd}
+	c := getCmdContext{workingDir: dir, gitCommand: newGitCommand}
 	if _, err := c.getDefaultBranchName(); !errors.Is(err, errNoCommits) {
 		t.Fatalf("expected no commits, got %v", err)
 	}
@@ -181,8 +181,10 @@ func TestUpdateUnbornBranchWithoutDiagnostics(t *testing.T) {
 	}
 	c := testGetContext(getLocalDir(repo))
 	// Git's human-readable diagnostics may be translated or unavailable.
-	c.shellCommand = func(command string) *exec.Cmd {
-		return newShellCmd(command + " 2>/dev/null")
+	c.gitCommand = func(args ...string) *exec.Cmd {
+		cmd := newGitCommand(args...)
+		cmd.Stderr = io.Discard
+		return cmd
 	}
 	if _, err := c.getDefaultBranchName(); !errors.Is(err, errNoCommits) {
 		t.Errorf("default branch lookup: got %v, want no commits", err)
@@ -200,11 +202,11 @@ func TestUpdateUnresolvedHeadWithExistingBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := testGetContext(getLocalDir(repo))
-	c.shellCommand = func(command string) *exec.Cmd {
-		if strings.HasPrefix(command, "git rev-parse ") {
-			return newShellCmd("exit 1")
+	c.gitCommand = func(args ...string) *exec.Cmd {
+		if args[0] == "rev-parse" {
+			return newGitCommand("rev-parse", "--verify", "--quiet", "refs/heads/missing")
 		}
-		return newShellCmd(command)
+		return newGitCommand(args...)
 	}
 	// An unresolved HEAD alone doesn't prove the branch is unborn.
 	var exitErr *exec.ExitError
@@ -237,17 +239,17 @@ func TestUpdateStopsOnHeadInspectionFailure(t *testing.T) {
 			}
 			c := testGetContext(dir)
 			checkedOut := false
-			c.shellCommand = func(command string) *exec.Cmd {
-				if strings.HasPrefix(command, "git checkout ") {
+			c.gitCommand = func(args ...string) *exec.Cmd {
+				if args[0] == "checkout" {
 					checkedOut = true
 				}
-				if checkedOut == tc.afterCheckout && strings.Contains(command, "--symbolic-full-name") {
-					return newShellCmd("exit 128")
+				if checkedOut == tc.afterCheckout && args[0] == "rev-parse" {
+					return newGitCommand("rev-parse", "--verify", "refs/heads/missing")
 				}
-				if strings.HasPrefix(command, "git merge ") || strings.HasPrefix(command, "git ls-remote ") {
-					t.Errorf("unexpected command after failed HEAD check: %s", command)
+				if args[0] == "merge" || args[0] == "ls-remote" {
+					t.Errorf("unexpected command after failed HEAD check: %v", args)
 				}
-				return newShellCmd(command)
+				return newGitCommand(args...)
 			}
 			err := c.doGet(repo, tc.ref, true)
 			var exitErr *exec.ExitError
@@ -359,6 +361,58 @@ func TestGetUpdateRejectsDivergedHistory(t *testing.T) {
 	checkFile(t, filepath.Join(dir, "tracked"), "local")
 }
 
+func TestGitCommandLine(t *testing.T) {
+	args := []string{"clone", "--recursive", "--", "https://git.example.org/team/project.git", "team's $workspace"}
+	want := `git clone --recursive -- https://git.example.org/team/project.git 'team'\''s $workspace'`
+	if got := gitCommandLine(args); got != want {
+		t.Errorf("displayed command = %q, want %q", got, want)
+	}
+}
+
+func TestGitCheckoutWithoutShell(t *testing.T) {
+	workspace := gitWorkspace(t)
+	dir := filepath.Join(workspace, "project's $workspace")
+	git(t, workspace, "init", "-b", "trunk", dir)
+	git(t, dir, "commit", "--allow-empty", "-m", "initial")
+	const ref = "topic/it's-$HOME;build@25%"
+	git(t, dir, "branch", ref)
+
+	// Only Git is on PATH. Both checkout and the HEAD probe are builtins.
+	bin := t.TempDir()
+	exe, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(exe, filepath.Join(bin, filepath.Base(exe))); err != nil {
+		t.Skipf("cannot isolate Git on PATH: %v", err)
+	}
+	t.Setenv("PATH", bin)
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name    string
+		command func(...string) *exec.Cmd
+	}{
+		{"get", newGitCommand},
+		{"json", func(args ...string) *exec.Cmd { return nonInteractiveGitCommand(ctx, args...) }},
+		{"sync", func(args ...string) *exec.Cmd { return syncGitCommand(ctx, args...) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			git(t, dir, "checkout", "trunk")
+			c := testGetContext(dir)
+			c.gitCommand = tt.command
+			if err := c.checkout(ref); err != nil {
+				t.Fatal(err)
+			}
+			if detached, err := c.isDetachedHead(); err != nil || detached {
+				t.Fatalf("expected an attached HEAD, got detached=%t, err=%v", detached, err)
+			}
+			if got := git(t, dir, "branch", "--show-current"); got != ref {
+				t.Fatalf("checked out %q, want %q", got, ref)
+			}
+		})
+	}
+}
+
 func TestGetChecksOutRefInClone(t *testing.T) {
 	gitWorkspace(t)
 	repo := mustParseGitRepo("https://git.example.org/team/project.git")
@@ -391,7 +445,7 @@ func TestGetChecksOutRefInClone(t *testing.T) {
 	for _, ref := range []string{"v1.0.0", "topic", first, "missing"} {
 		t.Run(ref, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "project's clone")
-			c := getCmdContext{workingDir: dest, shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stderr: io.Discard}
+			c := testGetContext(dest)
 			err := c.doGet(repo, ref, false)
 			if branch := git(t, caller, "branch", "--show-current"); branch != "caller" {
 				t.Fatalf("checkout changed the calling repository to %q", branch)
@@ -442,7 +496,7 @@ func TestGetSubmodulesFollowRequestedRef(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "project")
-			c := getCmdContext{workingDir: dest, shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stderr: io.Discard}
+			c := testGetContext(dest)
 			if tc.update {
 				if err := c.doGet(repo, "", false); err != nil {
 					t.Fatal(err)
@@ -468,7 +522,7 @@ func TestGetSubmodulesFollowRequestedRef(t *testing.T) {
 	for _, ref := range []string{"v1", "unavailable"} {
 		t.Run("unavailable default/"+ref, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "project")
-			c := getCmdContext{workingDir: dest, shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stderr: io.Discard}
+			c := testGetContext(dest)
 			err := c.doGet(repo, ref, false)
 			if ref == "unavailable" {
 				if err == nil || !strings.Contains(err.Error(), "submodule update") {
@@ -494,7 +548,7 @@ func TestGetUpdateToTagSkipsUpstreamMerge(t *testing.T) {
 	if err := getProject(t, repo, false); err != nil {
 		t.Fatal(err)
 	}
-	c := getCmdContext{workingDir: getLocalDir(repo), shellCommand: newShellCmd, cmdEchoFunc: func(string, string) {}, stderr: io.Discard}
+	c := testGetContext(getLocalDir(repo))
 	if err := c.doGet(repo, "v1", true); err != nil {
 		t.Fatal(err)
 	}

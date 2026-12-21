@@ -8,9 +8,35 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestReleaseSubmodulesStopOnFailure(t *testing.T) {
+	for _, stage := range []string{"sync", "update"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := gitWorkspace(t)
+			git(t, dir, "init", "-b", "trunk")
+			writeFile(t, filepath.Join(dir, ".gitmodules"), "")
+			c := testGetContext(dir)
+			failed := false
+			c.gitCommand = func(args ...string) *exec.Cmd {
+				if failed {
+					t.Fatalf("unexpected Git command after %s failed: %v", stage, args)
+				}
+				if slices.Contains(args, stage) {
+					failed = true
+					return newGitCommand("rev-parse", "--verify", "--quiet", "refs/heads/missing")
+				}
+				return newGitCommand(args...)
+			}
+			if err := c.updateReleaseSubmodules(); !failed || !gitExitedWith(err, 1) {
+				t.Fatalf("expected Git error from %s, got %v", stage, err)
+			}
+		})
+	}
+}
 
 func TestLatestRelease(t *testing.T) {
 	for _, tc := range []struct {
@@ -139,8 +165,8 @@ func TestGetLatestFailedCloneCanRetry(t *testing.T) {
 				git(t, remote, "tag", "-f", "v1.0.0", "HEAD:tracked")
 			case "retagged during clone":
 				git(t, remote, "commit", "--allow-empty", "-m", "advance")
-				c.cmdEchoFunc = func(cmd, dir string) {
-					if strings.HasPrefix(cmd, "git clone ") {
+				c.cmdEchoFunc = func(args []string, dir string) {
+					if args[0] == "clone" {
 						git(t, remote, "tag", "-f", "v1.0.0")
 					}
 				}
@@ -160,7 +186,7 @@ func TestGetLatestFailedCloneCanRetry(t *testing.T) {
 			}
 
 			// A normal get without --update should now succeed.
-			c.cmdEchoFunc = func(string, string) {}
+			c.cmdEchoFunc = nil
 			git(t, remote, "tag", "-f", "v1.0.0", valid)
 			if err := c.doGet(repo, "latest", false); err != nil {
 				t.Fatal(err)
@@ -180,8 +206,8 @@ func TestGetLatestPreservesConcurrentDestination(t *testing.T) {
 	git(t, remote, "tag", "v1.0.0")
 	c := testGetContext(getLocalDir(repo))
 	notes := filepath.Join(c.workingDir, "notes")
-	c.cmdEchoFunc = func(cmd, dir string) {
-		if strings.HasPrefix(cmd, "git checkout ") {
+	c.cmdEchoFunc = func(args []string, dir string) {
+		if args[0] == "checkout" {
 			writeFile(t, notes, "keep")
 		}
 	}
@@ -246,11 +272,11 @@ func TestLatestOnlyResolvesExplicitGetRequests(t *testing.T) {
 	remote := localRemote(t, repo.String())
 	git(t, remote, "branch", "latest")
 	c := testGetContext(getLocalDir(repo))
-	c.shellCommand = func(cmd string) *exec.Cmd {
-		if strings.Contains(cmd, "ls-remote") || strings.Contains(cmd, "for-each-ref") {
-			t.Fatalf("unexpected tag discovery: %s", cmd)
+	c.gitCommand = func(args ...string) *exec.Cmd {
+		if args[0] == "ls-remote" || args[0] == "for-each-ref" {
+			t.Fatalf("unexpected tag discovery: %v", args)
 		}
-		return newShellCmd(cmd)
+		return newGitCommand(args...)
 	}
 	if err := c.doGet(repo, "", false); err != nil {
 		t.Fatal(err)
@@ -317,8 +343,8 @@ func TestGetLatestRejectsUnsafeUpdate(t *testing.T) {
 			case "not a commit":
 				git(t, remote, "tag", "-f", "v1.0.0", "HEAD:tracked")
 			case "retagged during fetch":
-				c.cmdEchoFunc = func(cmd, dir string) {
-					if strings.HasPrefix(cmd, "git fetch ") {
+				c.cmdEchoFunc = func(args []string, dir string) {
+					if args[0] == "fetch" {
 						git(t, remote, "tag", "-f", "v1.0.0", before)
 					}
 				}
