@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-github/v57/github"
 	"github.com/mtibben/orgit/syncprinter"
@@ -187,6 +191,105 @@ func TestCancelledWorkerIsUnfinished(t *testing.T) {
 	logger.EndProgressLine("cancelled")
 	if !strings.HasSuffix(out.String(), "Sync cancelled: 1 repository\n  1 unfinished\n") {
 		t.Errorf("unexpected cancellation summary: %q", out.String())
+	}
+}
+
+func TestSyncAbsentArchiveNeverCountsAsWork(t *testing.T) {
+	for _, tidy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tidy=%t", tidy), func(t *testing.T) {
+			t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+			absent := remoteRepo("absent")
+			absent.IsArchived = true
+			useWorkspaceProvider(t, absent)
+			var out bytes.Buffer
+			logger := NewProgressLogger("info")
+			logger.Printer = syncprinter.NewPrinter(&out)
+			if err := doSync(context.Background(), "git.example.org/team", true, true, true, tidy, logger); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out.String(), "Syncing repos...") || !strings.HasSuffix(out.String(), "Sync complete: 0 repositories\n") {
+				t.Errorf("absent archive appeared in progress: %q", out.String())
+			}
+		})
+	}
+}
+
+func TestCancelledSyncExcludesAbsentArchive(t *testing.T) {
+	t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	logger := NewProgressLogger("info")
+	logger.Printer = syncprinter.NewPrinter(&out)
+	workers := NewSyncReposWorkerPool(ctx, true, true, true, logger)
+	absent := remoteRepo("absent")
+	absent.IsArchived = true
+	cancel()
+	workers.submit(absent)
+	if err := workers.Wait(); err != nil {
+		t.Errorf("unexpected work for absent archive: %v", err)
+	}
+	logger.EndProgressLine("cancelled")
+	if got := out.String(); got != "Sync cancelled: 0 repositories\n" {
+		t.Errorf("unexpected cancellation summary: %q", got)
+	}
+}
+
+func TestCancelledTidyCountsWorkBeyondPoolLimit(t *testing.T) {
+	w := gitWorkspace(t)
+	const count = SyncWorkerPoolSize + 3
+	provider := useWorkspaceProvider(t)
+	for i := range count {
+		provider.repos = append(provider.repos, remoteRepo(fmt.Sprintf("project-%d", i)))
+	}
+	absent := remoteRepo("absent")
+	absent.IsArchived = true
+	provider.repos = append(provider.repos, absent, remoteRepo("ignored"))
+	writeFile(t, filepath.Join(w, ".orgitignore"), "git.example.org/team/ignored\n")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	logger := NewProgressLogger("info")
+	logger.Printer = syncprinter.NewPrinter(&out)
+	// Hold each worker before it starts Git. Cancel when the pool fills,
+	// leaving more repositories in the plan than can have been submitted.
+	var started atomic.Int32
+	logger.WriterFor = func(string) io.Writer {
+		if started.Add(1) == SyncWorkerPoolSize {
+			cancel()
+		}
+		<-ctx.Done()
+		return io.Discard
+	}
+	err := doSync(ctx, "git.example.org/team", true, true, true, true, logger)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	want := fmt.Sprintf("Sync cancelled: %d repositories\n  %d unfinished\n", count, count)
+	if !strings.HasSuffix(out.String(), want) {
+		t.Errorf("expected %q, got %q", want, out.String())
+	}
+}
+
+func TestTidyCountsArchiveAfterRename(t *testing.T) {
+	w := gitWorkspace(t)
+	current := remoteRepo("current")
+	current.IsArchived = true
+	provider := useWorkspaceProvider(t, current)
+	provider.renamed = map[string]RemoteRepo{"team/old": current}
+	old := remoteRepo("old").RepoName.LocalPathAbsolute()
+	git(t, w, "init", old)
+	writeFile(t, filepath.Join(old, "notes"), "keep")
+	var out bytes.Buffer
+	logger := NewProgressLogger("info")
+	logger.Printer = syncprinter.NewPrinter(&out)
+	if err := doSync(context.Background(), "git.example.org/team", true, true, true, true, logger); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, filepath.Join(w, ".archive", current.RepoName.String(), "notes"), "keep")
+	if !strings.HasSuffix(out.String(), "Sync complete: 1 repository\n  1 archived\n") {
+		t.Errorf("unexpected summary after rename: %q", out.String())
 	}
 }
 
