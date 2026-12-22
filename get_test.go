@@ -24,7 +24,7 @@ func TestGetArgs(t *testing.T) {
 		{"https://example.org/team/repo.git", "example.org/team/repo", ""},
 	} {
 		t.Run(tt.input, func(t *testing.T) {
-			repo, ref, err := parseGetArg(tt.input, false)
+			repo, ref, err := parseGetArg(newRepoProviders(), tt.input, false)
 			if err != nil {
 				t.Fatal(err)
 			}

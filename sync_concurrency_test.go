@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,28 +24,33 @@ func TestProviderClientLifetime(t *testing.T) {
 	t.Setenv("GH_TOKEN", "test-token")
 	t.Setenv("GITLAB_HOST", "git.example.org")
 	t.Setenv("GITLAB_TOKEN", "test-token")
-	resolve := func(name string) repoProvider {
+	t.Setenv("GITLAB_HOSTS", "git.example.org")
+	providers := newRepoProviders()
+	resolve := func(name string, logger *progressLogger) repoProvider {
 		t.Helper()
-		p, err := repoProviderFor(context.Background(), name)
+		p, err := providers.resolve(context.Background(), name, logger.debug)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return p
 	}
 
-	useProvider(t, newGithubRepoProvider())
-	gh := resolve("github.com/team").(githubRepoProvider)
-	nextGH := resolve("github.com/team").(githubRepoProvider)
+	text := newSyncLogger("debug", false)
+	json := newSyncLogger("debug", true)
+	gh := resolve("github.com/team", text).(githubRepoProvider)
+	nextGH := resolve("github.com/team", json).(githubRepoProvider)
 	first := gh.client
 	if err := gh.initClient(context.Background()); err != nil || first == nil || first != gh.client || first == nextGH.client {
 		t.Fatal("expected one GitHub client per sync")
 	}
 
-	useProvider(t, newGitlabRepoProvider("git.example.org"))
-	gl := resolve("git.example.org/team").(gitlabRepoProvider)
+	gl := resolve("git.example.org/team", text).(gitlabRepoProvider)
 	client := gl.client
 	err := gl.initClient(context.Background())
-	nextGL := resolve("git.example.org/team").(gitlabRepoProvider)
+	nextGL := resolve("git.example.org/team", json).(gitlabRepoProvider)
+	if !gl.debug || nextGL.debug {
+		t.Fatal("GitLab debug logging must be enabled only for text mode")
+	}
 	if !gl.authenticated || !nextGL.authenticated {
 		t.Fatal("expected both GitLab clients to use the configured token")
 	}
@@ -76,6 +82,54 @@ func (g *requestGate) enter(ctx context.Context) error {
 	}
 }
 
+type gatedProvider struct {
+	*workspaceProvider
+	gate *requestGate
+}
+
+func (p gatedProvider) listRepos(ctx context.Context, org string, archive bool, repos chan remoteRepo) error {
+	defer p.gate.active.Add(-1)
+	if err := p.gate.enter(ctx); err != nil {
+		return err
+	}
+	return p.workspaceProvider.listRepos(ctx, org, archive, repos)
+}
+
+func TestConcurrentSyncCommands(t *testing.T) {
+	t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gate := &requestGate{limit: 2, ready: make(chan struct{})}
+	// Both commands must reach discovery before either can return.
+	failing := newWorkspaceProvider()
+	failing.listErr = errors.New("text discovery failed")
+	text := newRootCommandWithProviders([]string{"sync", "--log-level", "quiet", "git.example.org/team"},
+		repoProviders{gatedProvider{failing, gate}})
+	project := testRemoteRepo("json")
+	jsonCmd := newRootCommandWithProviders([]string{"sync", "--json", "--log-level", "debug", "--no-clone", "git.example.org/team"},
+		repoProviders{gatedProvider{newWorkspaceProvider(project), gate}})
+	var textOut, textErr, jsonOut, jsonErr bytes.Buffer
+	text.SetOut(&textOut)
+	text.SetErr(&textErr)
+	jsonCmd.SetOut(&jsonOut)
+	jsonCmd.SetErr(&jsonErr)
+
+	done := make(chan error, 1)
+	go func() { done <- text.ExecuteContext(ctx) }()
+	err := jsonCmd.ExecuteContext(ctx)
+	textResult := <-done
+	if !errors.Is(textResult, failing.listErr) || textOut.Len() != 0 || !strings.Contains(textErr.String(), failing.listErr.Error()) {
+		t.Fatalf("text sync: %v, stdout %q, stderr %q", textResult, textOut.String(), textErr.String())
+	}
+	if err != nil || jsonErr.Len() != 0 {
+		t.Fatalf("JSON sync: %v, stderr %q", err, jsonErr.String())
+	}
+	got := decodeOutput(t, jsonOut.Bytes())
+	if got.Status != "complete" || len(got.Repositories) != 1 || got.Repositories[0]["path"] != project.name.String() {
+		t.Fatalf("unexpected JSON sync result: %+v", got)
+	}
+}
+
 type streamingProvider struct {
 	workspaceProvider
 	started <-chan struct{}
@@ -102,7 +156,6 @@ func TestSyncStreamsBeforeDiscoveryFinishes(t *testing.T) {
 	p := &streamingProvider{started: gate.ready}
 	p.prefix = "git.example.org/"
 	p.repos = []remoteRepo{testRemoteRepo("first"), testRemoteRepo("second")}
-	useProvider(t, p)
 	logger := newProgressLogger("quiet")
 	logger.writerFor = func(string) io.Writer {
 		defer gate.active.Add(-1)
@@ -111,7 +164,7 @@ func TestSyncStreamsBeforeDiscoveryFinishes(t *testing.T) {
 		}
 		return io.Discard
 	}
-	if err := doSync(ctx, "git.example.org/team", false, false, false, false, logger); err != nil {
+	if err := doSync(ctx, repoProviders{p}, "git.example.org/team", false, false, false, false, logger); err != nil {
 		t.Fatal(err)
 	}
 	if logger.stats != (syncStats{total: 2, skipped: 2}) {
@@ -301,8 +354,7 @@ func TestTidyLookupFailureCancelsPendingWork(t *testing.T) {
 	}}
 	p.prefix = "git.example.org/"
 	p.repos = []remoteRepo{testRemoteRepo("new")}
-	useProvider(t, p)
-	if err := doSync(ctx, "git.example.org/team", false, false, false, true, newProgressLogger("quiet")); !errors.Is(err, failure) {
+	if err := doSync(ctx, repoProviders{p}, "git.example.org/team", false, false, false, true, newProgressLogger("quiet")); !errors.Is(err, failure) {
 		t.Fatalf("lost lookup failure: %v", err)
 	}
 	select {

@@ -25,7 +25,6 @@ func TestCheckoutHookEnvironment(t *testing.T) {
 		t.Run(command, func(t *testing.T) {
 			gitWorkspace(t)
 			project := testRemoteRepo("project")
-			useWorkspaceProvider(t, project)
 			localRemote(t, project.cloneURL)
 			if err := getProject(t, mustParseGitRepo(project.cloneURL), false); err != nil {
 				t.Fatal(err)
@@ -42,7 +41,7 @@ func TestCheckoutHookEnvironment(t *testing.T) {
 			if command == "get" {
 				runJSON(t, false, "get", "--json", "--update", project.cloneURL)
 			} else {
-				runJSON(t, false, "sync", "--json", "git.example.org/team")
+				runJSONWithProviders(t, repoProviders{newWorkspaceProvider(project)}, false, "sync", "--json", "git.example.org/team")
 			}
 			checkFile(t, output, dir+"\n0")
 		})

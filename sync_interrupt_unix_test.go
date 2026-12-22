@@ -29,17 +29,15 @@ func (stalledProvider) listRepos(ctx context.Context, _ string, _ bool, _ chan r
 func TestSyncInterruptDuringDiscovery(t *testing.T) {
 	// Run the CLI in a child because it handles process signals and calls os.Exit.
 	if mode := os.Getenv("ORGIT_TEST_INTERRUPT"); mode != "" {
-		provider := useWorkspaceProvider(t)
-		knownGitProviders = []repoProvider{stalledProvider{provider}}
-		os.Args = []string{"orgit", "sync", "git.example.org/team"}
+		providers := repoProviders{stalledProvider{newWorkspaceProvider()}}
+		args := []string{"sync", "git.example.org/team"}
 		switch mode {
 		case "json":
-			os.Args = append(os.Args, "--json")
+			args = append(args, "--json")
 		case "quiet":
-			os.Args = append(os.Args, "--log-level", "quiet")
+			args = append(args, "--log-level", "quiet")
 		}
-		main()
-		t.Fatal("interrupted sync returned success")
+		os.Exit(exitCode(newRootCommandWithProviders(args, providers).Execute()))
 	}
 
 	for _, mode := range []string{"text", "quiet", "json"} {

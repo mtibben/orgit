@@ -207,7 +207,7 @@ func TestSyncCancelsCredentialLookup(t *testing.T) {
 	authHelper(t, "gh", "wait")
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	err := doSync(ctx, "github.com/team", false, false, false, false, newProgressLogger("quiet"))
+	err := doSync(ctx, newRepoProviders(), "github.com/team", false, false, false, false, newProgressLogger("quiet"))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected cancellation during credential lookup, got %v", err)
 	}
@@ -231,7 +231,7 @@ func TestGithubCLIOncePerSync(t *testing.T) {
 		return apiResponse(http.StatusNotFound, "{}"), nil
 	})
 	for i := 1; i <= 2; i++ {
-		p, err := repoProviderFor(context.Background(), "github.com/team")
+		p, err := newRepoProviders().resolve(context.Background(), "github.com/team", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -461,8 +461,7 @@ func TestTidyKeepsPrivateGitlabCheckoutWithoutCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	gl.client = client
-	useProvider(t, gl)
-	if err := doSync(context.Background(), "git.example.org/team", false, false, false, true, newProgressLogger("quiet")); err != nil {
+	if err := doSync(context.Background(), repoProviders{gl}, "git.example.org/team", false, false, false, true, newProgressLogger("quiet")); err != nil {
 		t.Fatal(err)
 	}
 	checkFile(t, filepath.Join(private, "notes"), "keep")

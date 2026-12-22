@@ -26,10 +26,65 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestCommandFailures(t *testing.T) {
-	defer func(level string) { logLevelFlag = level }(logLevelFlag)
+func TestSyncLogLevelIsolation(t *testing.T) {
+	first := newRootCommand(nil)
+	syncCmd, _, err := first.Find([]string{"sync"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syncCmd.Flags().Set("log-level", "debug"); err != nil {
+		t.Fatal(err)
+	}
+	second := newRootCommand([]string{"sync", "--log-level", "quiet", "invalid"})
+	var stderr bytes.Buffer
+	second.SetErr(&stderr)
+	if err := second.Execute(); err == nil {
+		t.Fatal("expected an invalid namespace")
+	}
+	if got := syncCmd.Flag("log-level").Value.String(); got != "debug" {
+		t.Fatalf("another command changed the log level to %q", got)
+	}
+}
+
+func TestGetUsesCommandGitlabHosts(t *testing.T) {
 	gitWorkspace(t)
-	useWorkspaceProvider(t)
+	project := testRemoteRepo("project")
+	localRemote(t, project.cloneURL)
+	t.Setenv("GITLAB_HOSTS", "git.example.org")
+	root := newRootCommand([]string{"get", "--json", project.name.String()})
+	t.Setenv("GITLAB_HOSTS", "other.example.org")
+	var stdout bytes.Buffer
+	root.SetOut(&stdout)
+	if err := root.Execute(); err != nil {
+		t.Fatalf("get failed with configured host: %v, %s", err, stdout.String())
+	}
+	checkFile(t, filepath.Join(project.name.localPathAbsolute(), "tracked"), "original")
+}
+
+func TestSyncUsesCommandGitlabHosts(t *testing.T) {
+	t.Setenv("ORGIT_WORKSPACE", t.TempDir())
+	args := []string{"sync", "--log-level", "quiet", "git.example.org/team"}
+	t.Setenv("GITLAB_HOSTS", "git.example.org")
+	first := newRootCommand(args)
+	t.Setenv("GITLAB_HOSTS", "other.example.org")
+	second := newRootCommand(args)
+
+	// Cancellation stops a recognized host at credential lookup, before any API request.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var stderr bytes.Buffer
+	first.SetErr(&stderr)
+	second.SetErr(&stderr)
+	if err := first.ExecuteContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first command lost its configured host: %v", err)
+	}
+	if err := second.ExecuteContext(ctx); err == nil || !strings.Contains(err.Error(), "GITLAB_HOSTS") {
+		t.Fatalf("second command inherited the first command's host: %v", err)
+	}
+}
+
+func TestCommandFailures(t *testing.T) {
+	gitWorkspace(t)
 	project := testRemoteRepo("project")
 	writeFile(t, filepath.Join(project.name.localPathAbsolute(), "notes"), "keep")
 	next := testRemoteRepo("next")
@@ -92,12 +147,11 @@ func TestCancelledGetDoesNotClone(t *testing.T) {
 }
 
 func TestJSONCancelledSyncReturnsAfterCleanup(t *testing.T) {
-	defer func(level string) { logLevelFlag = level }(logLevelFlag)
 	t.Setenv("ORGIT_WORKSPACE", t.TempDir())
-	useWorkspaceProvider(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	root := newRootCommand([]string{"sync", "--log-level", "debug", "--json", "git.example.org/team"})
+	args := []string{"sync", "--log-level", "debug", "--json", "git.example.org/team"}
+	root := newRootCommandWithProviders(args, repoProviders{newWorkspaceProvider()})
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
@@ -108,7 +162,11 @@ func TestJSONCancelledSyncReturnsAfterCleanup(t *testing.T) {
 	if got := decodeOutput(t, stdout.Bytes()); got.Status != "cancelled" || len(got.Errors) != 1 || got.Errors[0].Code != "cancelled" {
 		t.Fatalf("unexpected cancellation report: %+v", got)
 	}
-	if logLevelFlag != "debug" {
-		t.Fatalf("sync did not restore the log level: %q", logLevelFlag)
+	syncCmd, _, err := root.Find(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := syncCmd.Flag("log-level").Value.String(); got != "debug" {
+		t.Fatalf("JSON mode changed the log level to %q", got)
 	}
 }
